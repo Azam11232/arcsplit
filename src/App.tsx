@@ -58,6 +58,7 @@ function ArcSplitApp() {
   const [section, setSection] = useState<Section>('send')
   const [hasVisitedAnalytics, setHasVisitedAnalytics] = useState(false)
   const [hasPreparedAnalytics, setHasPreparedAnalytics] = useState(false)
+  const [analyticsOpenedAt, setAnalyticsOpenedAt] = useState<number | undefined>(undefined)
   const [step, setStep] = useState<Step>(0)
   const [amountRaw, setAmountRaw] = useState<bigint>(0n)
   const [recipients, setRecipients] = useState<Recipient[]>(createInitialRecipients)
@@ -123,7 +124,10 @@ function ArcSplitApp() {
     if (section === 'send' && nextSection !== 'send' && sendFlowCompleted) {
       resetSendFlow()
     }
-    if (nextSection === 'analytics') setHasVisitedAnalytics(true)
+    if (nextSection === 'analytics') {
+      if (section !== 'analytics') setAnalyticsOpenedAt(performance.now())
+      setHasVisitedAnalytics(true)
+    }
     setSection(nextSection)
   }, [section, sendFlowCompleted, resetSendFlow])
 
@@ -362,7 +366,7 @@ function ArcSplitApp() {
           {section === 'history' && <HistoryScreen />}
           {shouldMountAnalytics && (
             <div hidden={section !== 'analytics'}>
-              <AnalyticsScreen />
+              <AnalyticsScreen openedAt={analyticsOpenedAt} />
             </div>
           )}
         </div>

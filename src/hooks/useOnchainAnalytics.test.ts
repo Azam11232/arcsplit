@@ -5,6 +5,7 @@ import { useOnchainAnalytics } from './useOnchainAnalytics'
 const mocks = vi.hoisted(() => ({
   scan: vi.fn(),
   readCache: vi.fn(),
+  readLiveCache: vi.fn(),
   mainnetNetwork: {
     chainId: 5042,
     name: 'Arc Mainnet',
@@ -43,6 +44,7 @@ vi.mock('@/utils/arcsplit', () => ({
 }))
 
 vi.mock('@/utils/onchainAnalytics', () => ({
+  readLiveOnchainScanCache: mocks.readLiveCache,
   scanOnchainDistributions: mocks.scan,
   readOnchainScanCache: mocks.readCache,
 }))
@@ -55,7 +57,9 @@ beforeEach(() => {
   mocks.mainnetNetwork.analyticsContractAddresses = [mocks.mainnetNetwork.contractAddress]
   mocks.scan.mockReset()
   mocks.readCache.mockReset()
+  mocks.readLiveCache.mockReset()
   mocks.readCache.mockReturnValue({})
+  mocks.readLiveCache.mockReturnValue({})
   mocks.scan.mockImplementation(async (_client, options) => ({
     records: [{
       id: `${options.chainId}:${options.payer}`,
@@ -109,6 +113,144 @@ describe('useOnchainAnalytics', () => {
         mocks.mainnetNetwork.contractAddress,
       ])
     }
+  })
+
+  it('publishes the live-verified in-memory snapshot once while synchronization continues', async () => {
+    const liveRecord = {
+      id: `5042:${mainnetWallet}:0`,
+      chainId: 5042,
+      contractAddress: mocks.mainnetNetwork.contractAddress,
+      networkName: 'Arc Mainnet',
+      payer: mainnetWallet,
+      txHash: `0x${'a'.repeat(64)}`,
+      blockNumber: 10n,
+      blockHash: `0x${'b'.repeat(64)}`,
+      logIndex: 0,
+      createdAt: 1_760_000_000_000,
+      totalRaw: '1000000',
+      recipients: [],
+      status: 'success',
+      verificationStatus: 'receipt-verified',
+    } as const
+    mocks.readLiveCache.mockReturnValue({
+      snapshot: {
+        records: [liveRecord],
+        coverage: {
+          deploymentBlock: 1n,
+          scannedThroughBlock: 20n,
+          scannedThroughHash: `0x${'b'.repeat(64)}`,
+        },
+      },
+    })
+    mocks.scan.mockReturnValue(new Promise(() => {}))
+
+    const hook = renderHook(() => useOnchainAnalytics(mainnetWallet, 5042))
+
+    await waitFor(() => expect(hook.result.current.state.status).toBe('partial'))
+    expect(mocks.readLiveCache).toHaveBeenCalledOnce()
+    expect(mocks.scan).toHaveBeenCalledOnce()
+    if (hook.result.current.state.status === 'partial') {
+      expect(hook.result.current.state.records).toEqual([liveRecord])
+      expect(hook.result.current.state.scannedThroughBlock).toBe(20n)
+      expect(hook.result.current.state.isScanning).toBe(true)
+      expect(hook.result.current.state.verifiedContractCount).toBe(1)
+      expect(hook.result.current.state.warning).toContain('synchronization continues')
+    }
+
+    hook.unmount()
+  })
+
+  it('keeps the verified state visible when a background refresh starts', async () => {
+    const liveRecord = {
+      id: `5042:${mainnetWallet}:0`,
+      chainId: 5042,
+      contractAddress: mocks.mainnetNetwork.contractAddress,
+      networkName: 'Arc Mainnet',
+      payer: mainnetWallet,
+      txHash: `0x${'a'.repeat(64)}`,
+      blockNumber: 10n,
+      blockHash: `0x${'b'.repeat(64)}`,
+      logIndex: 0,
+      createdAt: 1_760_000_000_000,
+      totalRaw: '1000000',
+      recipients: [],
+      status: 'success',
+      verificationStatus: 'receipt-verified',
+    } as const
+    const liveSnapshot = {
+      records: [liveRecord],
+      coverage: {
+        deploymentBlock: 1n,
+        scannedThroughBlock: 20n,
+        scannedThroughHash: `0x${'b'.repeat(64)}` as const,
+      },
+    }
+    mocks.readLiveCache.mockReturnValue({ snapshot: liveSnapshot })
+    mocks.scan.mockResolvedValueOnce(liveSnapshot)
+    mocks.scan.mockReturnValueOnce(new Promise(() => {}))
+
+    let observeRefreshState = false
+    const observedRefreshStates: string[] = []
+    const hook = renderHook(() => {
+      const current = useOnchainAnalytics(mainnetWallet, 5042)
+      if (observeRefreshState) observedRefreshStates.push(current.state.status)
+      return current
+    })
+
+    await waitFor(() => expect(hook.result.current.state.status).toBe('ready'))
+    observeRefreshState = true
+    act(() => hook.result.current.refresh())
+    await waitFor(() => expect(mocks.scan).toHaveBeenCalledTimes(2))
+
+    expect(hook.result.current.state.status).toBe('partial')
+    if (hook.result.current.state.status === 'partial') {
+      expect(hook.result.current.state.records).toEqual([liveRecord])
+      expect(hook.result.current.state.isScanning).toBe(true)
+    }
+    expect(observedRefreshStates).not.toContain('loading')
+    hook.unmount()
+  })
+
+  it('preserves the last live-verified totals when background synchronization fails', async () => {
+    const liveRecord = {
+      id: `5042:${mainnetWallet}:0`,
+      chainId: 5042,
+      contractAddress: mocks.mainnetNetwork.contractAddress,
+      networkName: 'Arc Mainnet',
+      payer: mainnetWallet,
+      txHash: `0x${'a'.repeat(64)}`,
+      blockNumber: 10n,
+      blockHash: `0x${'b'.repeat(64)}`,
+      logIndex: 0,
+      createdAt: 1_760_000_000_000,
+      totalRaw: '1000000',
+      recipients: [],
+      status: 'success',
+      verificationStatus: 'receipt-verified',
+    } as const
+    mocks.readLiveCache.mockReturnValue({
+      snapshot: {
+        records: [liveRecord],
+        coverage: {
+          deploymentBlock: 1n,
+          scannedThroughBlock: 20n,
+          scannedThroughHash: `0x${'b'.repeat(64)}`,
+        },
+      },
+    })
+    mocks.scan.mockRejectedValue(new Error('Could not scan the next block range.'))
+
+    const hook = renderHook(() => useOnchainAnalytics(mainnetWallet, 5042))
+
+    await waitFor(() => {
+      expect(hook.result.current.state.status).toBe('partial')
+      if (hook.result.current.state.status === 'partial') {
+        expect(hook.result.current.state.isScanning).toBe(false)
+        expect(hook.result.current.state.records).toEqual([liveRecord])
+        expect(hook.result.current.state.warning).toContain('Previously verified results are preserved')
+        expect(hook.result.current.state.syncError).toBe(true)
+      }
+    })
   })
 
   it('scans and combines all configured contract histories before reporting ready', async () => {
@@ -217,6 +359,80 @@ describe('useOnchainAnalytics', () => {
     if (hook.result.current.state.status === 'ready') {
       expect(hook.result.current.state.records).toHaveLength(2)
     }
+  })
+
+  it('publishes a failed contract while retaining live verified data from another scan', async () => {
+    const failedContract = mocks.mainnetNetwork.contractAddress
+    const scanningContract = '0x5555555555555555555555555555555555555555'
+    mocks.mainnetNetwork.analyticsContractAddresses = [failedContract, scanningContract]
+    const liveRecord = {
+      id: `5042:${failedContract}`,
+      chainId: 5042,
+      contractAddress: failedContract,
+      networkName: 'Arc Mainnet',
+      payer: mainnetWallet,
+      txHash: `0x${'d'.repeat(64)}`,
+      blockNumber: 10n,
+      blockHash: `0x${'b'.repeat(64)}`,
+      logIndex: 0,
+      createdAt: 1_760_000_000_000,
+      totalRaw: '1000000',
+      recipients: [],
+      status: 'success',
+      verificationStatus: 'receipt-verified',
+    } as const
+    mocks.readLiveCache.mockImplementation((options) => options.contractAddress === failedContract
+      ? {
+        snapshot: {
+          records: [liveRecord],
+          coverage: { deploymentBlock: 1n, scannedThroughBlock: 20n },
+        },
+      }
+      : {})
+    let releaseScan: ((result: ReturnType<typeof makeScanResult>) => void) | undefined
+
+    function makeScanResult() {
+      return {
+        records: [],
+        coverage: { deploymentBlock: 1n, scannedThroughBlock: 20n },
+      }
+    }
+
+    mocks.scan.mockImplementation((_client, options) => {
+      if (options.contractAddress === failedContract) {
+        return Promise.reject(new Error('RPC rate limit exceeded'))
+      }
+      options.onProgress?.({
+        phase: 'scanning',
+        fromBlock: 20n,
+        toBlock: 30n,
+        blocksScanned: 0n,
+        totalBlocks: 10n,
+        receiptsChecked: 0,
+        totalReceipts: 0,
+      })
+      return new Promise((resolve) => { releaseScan = resolve })
+    })
+
+    const hook = renderHook(() => useOnchainAnalytics(mainnetWallet, 5042))
+
+    await waitFor(() => {
+      const state = hook.result.current.state
+      expect(state.status).toBe('partial')
+      if (state.status === 'partial') {
+        expect(state.contracts.map(({ status }) => status)).toEqual(['failed', 'scanning'])
+      }
+    })
+    if (hook.result.current.state.status === 'partial') {
+      expect(hook.result.current.state.isScanning).toBe(true)
+      expect(hook.result.current.state.records).toEqual([liveRecord])
+      expect(hook.result.current.state.warning).toContain('RPC rate limit exceeded')
+    }
+
+    if (!releaseScan) throw new Error('Second contract scan did not start.')
+    await act(async () => { releaseScan?.(makeScanResult()) })
+    await waitFor(() => expect(hook.result.current.state.status).toBe('partial'))
+    hook.unmount()
   })
 
   it('keeps revalidation distinct when aggregating concurrent contract phases', async () => {
@@ -385,6 +601,47 @@ describe('useOnchainAnalytics', () => {
     if (hook.result.current.state.status === 'loading') {
       expect(hook.result.current.state.snapshot?.records).toHaveLength(1)
       expect(hook.result.current.state.snapshot?.records[0]?.txHash).toBe(cachedRecord.txHash)
+    }
+  })
+
+  it('keeps the saved preview visible when refreshed during a running synchronization', async () => {
+    const cachedRecord = {
+      id: '5042:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0',
+      chainId: 5042,
+      contractAddress: mocks.mainnetNetwork.contractAddress,
+      networkName: 'Arc Mainnet',
+      payer: mainnetWallet,
+      txHash: `0x${'a'.repeat(64)}`,
+      blockNumber: 10n,
+      blockHash: `0x${'b'.repeat(64)}`,
+      logIndex: 0,
+      createdAt: 1_760_000_000_000,
+      totalRaw: '1000000',
+      recipients: [],
+      status: 'success',
+      verificationStatus: 'unverified',
+    }
+    mocks.readCache.mockReturnValue({
+      snapshot: {
+        records: [cachedRecord],
+        coverage: {
+          deploymentBlock: 1n,
+          scannedThroughBlock: 20n,
+          scannedThroughHash: `0x${'b'.repeat(64)}`,
+        },
+      },
+    })
+    mocks.scan.mockReturnValue(new Promise(() => {}))
+    const hook = renderHook(() => useOnchainAnalytics(mainnetWallet, 5042))
+
+    await waitFor(() => expect(mocks.scan).toHaveBeenCalledOnce())
+    act(() => hook.result.current.refresh())
+    await waitFor(() => expect(mocks.scan).toHaveBeenCalledTimes(2))
+
+    expect(hook.result.current.state.status).toBe('loading')
+    if (hook.result.current.state.status === 'loading') {
+      expect(hook.result.current.state.snapshot?.records).toEqual([cachedRecord])
+      expect(hook.result.current.state.snapshot?.records[0]?.verificationStatus).toBe('unverified')
     }
   })
 
