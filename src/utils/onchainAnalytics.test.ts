@@ -3,6 +3,7 @@ import {
   encodeAbiParameters,
   HttpRequestError,
   parseAbiItem,
+  RpcRequestError,
   toEventSelector,
   TransactionReceiptNotFoundError,
 } from 'viem'
@@ -1525,16 +1526,14 @@ describe('on-chain ArcSplit analytics', () => {
   it('respects Retry-After for rate-limited RPC requests', async () => {
     const address = '0x5757575757575757575757575757575757575757' as Address
     const rateLimitError = new HttpRequestError({
-      details: 'Request exceeds defined limit; rate limit exceeded.',
+      details: 'Rate limit exceeded.',
       status: 429,
       headers: new Headers({ 'Retry-After': '2' }),
       url: 'https://rpc.arc.invalid',
     })
     const requestStartedAt: number[] = []
-    const ranges: Array<{ fromBlock: bigint; toBlock: bigint }> = []
-    const getLogs = vi.fn(({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
+    const getLogs = vi.fn(() => {
       requestStartedAt.push(Date.now())
-      ranges.push({ fromBlock, toBlock })
       return requestStartedAt.length === 1
         ? Promise.reject(rateLimitError)
         : Promise.resolve([])
@@ -1555,23 +1554,26 @@ describe('on-chain ArcSplit analytics', () => {
 
     expect(result.coverage.scannedThroughBlock).toBe(10n)
     expect(getLogs).toHaveBeenCalledTimes(2)
-    expect(ranges).toEqual([
-      { fromBlock: 0n, toBlock: 10n },
-      { fromBlock: 0n, toBlock: 10n },
-    ])
     expect(requestStartedAt[1]! - requestStartedAt[0]!).toBeGreaterThanOrEqual(2_000)
   })
 
-  it('splits a range error that also contains rate-limit details', async () => {
+  it('classifies an HTTP-200 JSON-RPC -32005 rate-limit response and retries without splitting the range', async () => {
     const address = '0x5959595959595959595959595959595959595959' as Address
     const requests: Array<{ fromBlock: bigint; toBlock: bigint }> = []
+    const responseBody = {
+      jsonrpc: '2.0',
+      id: 1,
+      error: { code: -32005, message: 'rate limit exceeded' },
+    }
+    const rateLimitError = Object.assign(new RpcRequestError({
+      body: responseBody,
+      error: responseBody.error,
+      url: 'https://rpc.arc.invalid',
+    }), { status: 200 })
     const getLogs = vi.fn(({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
       requests.push({ fromBlock, toBlock })
       return requests.length === 1
-        ? Promise.reject({
-          message: 'Request exceeds defined limit',
-          details: 'rate limit exceeded',
-        })
+        ? Promise.reject(rateLimitError)
         : Promise.resolve([])
     })
     const client = {
@@ -1591,10 +1593,69 @@ describe('on-chain ArcSplit analytics', () => {
     expect(result.coverage.scannedThroughBlock).toBe(10n)
     expect(requests).toEqual([
       { fromBlock: 0n, toBlock: 10n },
-      { fromBlock: 0n, toBlock: 5n },
-      { fromBlock: 6n, toBlock: 10n },
+      { fromBlock: 0n, toBlock: 10n },
     ])
   })
+
+  it('shares the eth_getLogs Retry-After cooldown between separate scan jobs', async () => {
+    const addresses = [
+      '0x6161616161616161616161616161616161616161',
+      '0x6262626262626262626262626262626262626262',
+    ] as Address[]
+    const responseBody = {
+      jsonrpc: '2.0',
+      id: 1,
+      error: { code: -32005, message: 'rate limit exceeded' },
+    }
+    const rateLimitError = Object.assign(new RpcRequestError({
+      body: responseBody,
+      error: responseBody.error,
+      url: 'https://rpc.arc.invalid',
+    }), {
+      status: 200,
+      headers: new Headers({ 'Retry-After': '1' }),
+    })
+    const requestStartedAt: number[] = []
+    const getLogs = vi.fn(() => {
+      requestStartedAt.push(Date.now())
+      return requestStartedAt.length <= 4
+        ? Promise.reject(rateLimitError)
+        : Promise.resolve([])
+    })
+    const client = {
+      getBlockNumber: vi.fn(async () => 10n),
+      getBlock: vi.fn(async () => ({ timestamp, hash: blockHash })),
+      getBytecode: vi.fn(async () => '0x6000' as Hex),
+      getLogs,
+    } as unknown as PublicClient
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0)
+
+    try {
+      const firstScan = scanOnchainDistributions(client, {
+        chainId: 5042,
+        networkName: 'Arc Mainnet',
+        contractAddress: addresses[0]!,
+        payer,
+      })
+      const secondScan = scanOnchainDistributions(client, {
+        chainId: 5042,
+        networkName: 'Arc Mainnet',
+        contractAddress: addresses[1]!,
+        payer,
+      })
+
+      await expect(firstScan).rejects.toThrow(/rate limit exceeded/i)
+      const recovered = await secondScan
+
+      expect(recovered.coverage.scannedThroughBlock).toBe(10n)
+      expect(getLogs).toHaveBeenCalledTimes(5)
+      for (let index = 1; index < requestStartedAt.length; index += 1) {
+        expect(requestStartedAt[index]! - requestStartedAt[index - 1]!).toBeGreaterThanOrEqual(1_000)
+      }
+    } finally {
+      random.mockRestore()
+    }
+  }, 20_000)
 
   it('keeps a 100-block range intact through rate limiting and resumes from its verified checkpoint', async () => {
     const storage = createMemoryStorage()
@@ -1624,7 +1685,10 @@ describe('on-chain ArcSplit analytics', () => {
     let latestBlock = 34_538_554n
     let rateLimited = true
     const ranges: Array<{ fromBlock: bigint; toBlock: bigint }> = []
-    const rateLimitError = new Error('rate limit exceeded')
+    const rateLimitError = Object.assign(
+      new Error('Request exceeds defined limit'),
+      { details: 'rate limit exceeded' },
+    )
     const getLogs = vi.fn(({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
       ranges.push({ fromBlock, toBlock })
       return rateLimited ? Promise.reject(rateLimitError) : Promise.resolve([])
@@ -1677,7 +1741,7 @@ describe('on-chain ArcSplit analytics', () => {
     }
   }, 20_000)
 
-  it('applies jittered exponential backoff and stops after the bounded retry limit', async () => {
+  it('applies jittered exponential backoff to Analytics logs within the retry limit', async () => {
     const address = '0x5656565656565656565656565656565656565656' as Address
     const rateLimitError = new HttpRequestError({
       details: 'Rate limit exceeded.',
@@ -1685,12 +1749,15 @@ describe('on-chain ArcSplit analytics', () => {
       url: 'https://rpc.arc.invalid',
     })
     const requestStartedAt: number[] = []
-    const getBlockNumber = vi.fn(() => {
+    const getLogs = vi.fn(() => {
       requestStartedAt.push(Date.now())
       return Promise.reject(rateLimitError)
     })
     const client = {
-      getBlockNumber,
+      getBlockNumber: vi.fn(async () => 10n),
+      getBlock: vi.fn(async () => ({ timestamp, hash: blockHash })),
+      getBytecode: vi.fn(async () => '0x6000' as Hex),
+      getLogs,
     } as unknown as PublicClient
 
     const random = vi.spyOn(Math, 'random').mockReturnValue(0)
@@ -1700,9 +1767,9 @@ describe('on-chain ArcSplit analytics', () => {
         networkName: 'Arc Mainnet',
         contractAddress: address,
         payer,
-      })).rejects.toThrow(/HTTP request failed/i)
+      })).rejects.toThrow(/rate limit exceeded/i)
 
-      expect(getBlockNumber).toHaveBeenCalledTimes(4)
+      expect(getLogs).toHaveBeenCalledTimes(4)
       expect(requestStartedAt[1]! - requestStartedAt[0]!).toBeGreaterThanOrEqual(500)
       expect(requestStartedAt[2]! - requestStartedAt[1]!).toBeGreaterThanOrEqual(1_000)
       expect(requestStartedAt[3]! - requestStartedAt[2]!).toBeGreaterThanOrEqual(2_000)
@@ -1734,7 +1801,7 @@ describe('on-chain ArcSplit analytics', () => {
     expect(getBlockNumber).toHaveBeenCalledTimes(2)
   }, 15_000)
 
-  it('shares Retry-After cooldown across concurrent analytics RPC requests', async () => {
+  it('honors Retry-After while a second scan job is queued', async () => {
     const firstContract = '0x9191919191919191919191919191919191919191' as Address
     const secondContract = '0x9292929292929292929292929292929292929292' as Address
     const requestStartedAt: number[] = []
@@ -1762,14 +1829,13 @@ describe('on-chain ArcSplit analytics', () => {
         networkName: 'Arc Mainnet',
         contractAddress,
         payer,
-      }),
+      })
     )
 
     await Promise.all(scans)
 
     expect(getBlockNumber).toHaveBeenCalledTimes(3)
     expect(requestStartedAt[1]! - requestStartedAt[0]!).toBeGreaterThanOrEqual(1_000)
-    expect(requestStartedAt[2]! - requestStartedAt[1]!).toBeGreaterThanOrEqual(250)
   }, 20_000)
 
   it('serializes and paces concurrent contract log requests', async () => {

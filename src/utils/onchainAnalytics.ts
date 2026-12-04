@@ -32,7 +32,6 @@ const RPC_RETRY_BASE_DELAY_MS = 250
 const RPC_RETRY_MAX_DELAY_MS = 8_000
 const RPC_RATE_LIMIT_RETRY_BASE_DELAY_MS = 1_000
 const RPC_RATE_LIMIT_RETRY_MAX_DELAY_MS = 30_000
-const RPC_RETRY_AFTER_MAX_MS = 60_000
 const RPC_MAX_ATTEMPTS = 4
 const RPC_RATE_LIMIT_SCAN_COOLDOWN_MS = 5_000
 const RECEIPT_RETRY_BASE_COOLDOWN_MS = 60_000
@@ -189,6 +188,16 @@ let activeRpcRequests = 0
 const queuedRpcRequests: Array<() => void> = []
 let nextRpcRequestAt = 0
 let rpcCooldownUntil = 0
+interface LogRpcThrottle {
+  retryAt: number
+  nextRequestAt: number
+  consecutiveRateLimits: number
+}
+const logRpcThrottles = new Map<string, LogRpcThrottle>()
+const analyticsLogClients = new WeakMap<object, PublicClient>()
+const analyticsScanTails = new Map<string, Promise<void>>()
+const fallbackRpcEndpointKeys = new WeakMap<object, string>()
+let nextFallbackRpcEndpointId = 0
 const rateLimitedScanCooldowns = new Map<string, { retryAt: number; message: string }>()
 const scanJobs = new Map<string, {
   promise: Promise<OnchainScanResult>
@@ -198,6 +207,44 @@ const scanJobs = new Map<string, {
 
 function normalizedAddress(address: string): string {
   return address.toLowerCase()
+}
+
+function rpcEndpointKey(client: PublicClient, chainId: number): string {
+  const url = client.transport?.value?.url ?? client.chain?.rpcUrls.default.http[0]
+  if (url) return url
+
+  let endpoint = fallbackRpcEndpointKeys.get(client)
+  if (!endpoint) {
+    endpoint = `chain:${client.chain?.id ?? chainId}:client:${nextFallbackRpcEndpointId}`
+    nextFallbackRpcEndpointId += 1
+    fallbackRpcEndpointKeys.set(client, endpoint)
+  }
+  return endpoint
+}
+
+function analyticsLogClient(client: PublicClient): PublicClient {
+  const cached = analyticsLogClients.get(client)
+  if (cached) return cached
+
+  const url = client.transport?.value?.url ?? client.chain?.rpcUrls.default.http[0]
+  if (!url || !client.chain || client.transport?.config.type !== 'http') return client
+
+  const logClient = createPublicClient({
+    chain: client.chain,
+    transport: http(url, { retryCount: 0, timeout: RPC_TIMEOUT_MS }),
+  })
+  analyticsLogClients.set(client, logClient)
+  return logClient
+}
+
+function withAnalyticsScanLimit<T>(endpoint: string, scan: () => Promise<T>): Promise<T> {
+  const previous = analyticsScanTails.get(endpoint) ?? Promise.resolve()
+  const current = previous.catch(() => undefined).then(scan)
+  const tail = current.then(() => undefined, () => undefined)
+  analyticsScanTails.set(endpoint, tail)
+  return current.finally(() => {
+    if (analyticsScanTails.get(endpoint) === tail) analyticsScanTails.delete(endpoint)
+  })
 }
 
 function isHash(value: unknown): value is Hash {
@@ -882,13 +929,22 @@ async function withRpcRequestLimit<T>(request: (contended: boolean) => Promise<T
   }
 }
 
-async function waitForRpcRequestStart(contended: boolean): Promise<void> {
+async function waitForRpcRequestStart(
+  contended: boolean,
+  logThrottle?: LogRpcThrottle,
+): Promise<void> {
   const now = Date.now()
-  const startAt = Math.max(rpcCooldownUntil, contended ? nextRpcRequestAt : now)
+  const startAt = Math.max(
+    rpcCooldownUntil,
+    logThrottle?.retryAt ?? 0,
+    logThrottle?.nextRequestAt ?? 0,
+    contended ? nextRpcRequestAt : now,
+  )
   if (startAt > now) {
     await new Promise((resolve) => setTimeout(resolve, startAt - now))
   }
   const startedAt = Date.now()
+  if (logThrottle) logThrottle.nextRequestAt = startedAt + RPC_MIN_REQUEST_INTERVAL_MS
   nextRpcRequestAt = startedAt + RPC_MIN_REQUEST_INTERVAL_MS
 }
 
@@ -941,15 +997,18 @@ function retryAfterMilliseconds(error: unknown): number | undefined {
   return undefined
 }
 
-function retryDelayMilliseconds(error: unknown, attempt: number): number | undefined {
+function retryDelayMilliseconds(
+  error: unknown,
+  attempt: number,
+  rateLimitAttempt = attempt,
+): number | undefined {
   const retryAfter = retryAfterMilliseconds(error)
-  if (retryAfter !== undefined && retryAfter > RPC_RETRY_AFTER_MAX_MS) return undefined
 
   const rateLimited = isRateLimitError(error)
   const backoff = Math.min(
     rateLimited ? RPC_RATE_LIMIT_RETRY_MAX_DELAY_MS : RPC_RETRY_MAX_DELAY_MS,
     (rateLimited ? RPC_RATE_LIMIT_RETRY_BASE_DELAY_MS : RPC_RETRY_BASE_DELAY_MS)
-      * (2 ** (attempt - 1)),
+      * (2 ** ((rateLimited ? rateLimitAttempt : attempt) - 1)),
   )
   const jitteredBackoff = Math.floor(backoff * (0.5 + Math.random() * 0.5))
   return Math.max(jitteredBackoff, retryAfter ?? 0)
@@ -957,6 +1016,20 @@ function retryDelayMilliseconds(error: unknown, attempt: number): number | undef
 
 function isRateLimitError(error: unknown): boolean {
   if (rpcErrorStatus(error) === 429) return true
+  const visited = new Set<object>()
+  let current = error
+  while (typeof current === 'object' && current !== null && !visited.has(current)) {
+    visited.add(current)
+    const record = current as Record<string, unknown>
+    if (
+      record.code === -32005
+      && typeof record.message === 'string'
+      && record.message.trim().toLowerCase() === 'rate limit exceeded'
+    ) {
+      return true
+    }
+    current = record.cause
+  }
   const message = errorText(error).toLowerCase()
   return ['rate limit', 'too many requests', 'http 429', '429'].some((phrase) =>
     message.includes(phrase),
@@ -964,7 +1037,7 @@ function isRateLimitError(error: unknown): boolean {
 }
 
 function isRangeLimitError(error: unknown): boolean {
-  if (rpcErrorStatus(error) === 429) return false
+  if (isRateLimitError(error)) return false
   const message = errorText(error).toLowerCase()
   return [
     'request exceeds defined limit',
@@ -977,6 +1050,7 @@ function isRangeLimitError(error: unknown): boolean {
     'response size',
     'max results',
     'maximum block',
+    'limit exceeded',
   ].some((phrase) => message.includes(phrase))
 }
 
@@ -1019,6 +1093,7 @@ function isTransientRpcError(error: unknown): boolean {
 interface RpcDiagnosticContext {
   method: string
   contractAddress: Address
+  endpointKey?: string
   blockNumber?: bigint
   fromBlock?: bigint
   toBlock?: bigint
@@ -1072,9 +1147,13 @@ async function requestWithRetry<T>(
 ): Promise<T> {
   return withRpcRequestLimit(async (contended) => {
     let lastError: unknown
+    const logThrottle = diagnostics?.method === 'eth_getLogs'
+      ? logRpcThrottles.get(diagnostics.endpointKey ?? 'default')
+        ?? { retryAt: 0, nextRequestAt: 0, consecutiveRateLimits: 0 }
+      : undefined
     for (let attempt = 1; attempt <= RPC_MAX_ATTEMPTS; attempt += 1) {
       let timeout: ReturnType<typeof setTimeout> | undefined
-      await waitForRpcRequestStart(contended)
+      await waitForRpcRequestStart(contended, logThrottle)
       const startedAt = Date.now()
       try {
         const result = await Promise.race([
@@ -1087,23 +1166,41 @@ async function requestWithRetry<T>(
           }),
         ])
         if (diagnostics) logRpcDiagnostic(diagnostics, attempt, Date.now() - startedAt)
+        if (logThrottle) {
+          logThrottle.consecutiveRateLimits = Math.max(0, logThrottle.consecutiveRateLimits - 1)
+          if (logThrottle.retryAt <= Date.now()) logThrottle.retryAt = 0
+          logRpcThrottles.set(diagnostics?.endpointKey ?? 'default', logThrottle)
+        }
         return result
       } catch (error) {
         lastError = error
         if (diagnostics) logRpcDiagnostic(diagnostics, attempt, Date.now() - startedAt, error, true)
-        const rangeLimited = isRangeLimitError(error)
-        const rateLimited = !rangeLimited && isRateLimitError(error)
-        const retryDelay = rangeLimited ? undefined : retryDelayMilliseconds(error, attempt)
+        const rateLimited = isRateLimitError(error)
+        if (rateLimited && logThrottle) logThrottle.consecutiveRateLimits += 1
+        const retryDelay = retryDelayMilliseconds(
+          error,
+          attempt,
+          logThrottle?.consecutiveRateLimits ?? attempt,
+        )
         if (rateLimited) {
           const retryAfter = retryAfterMilliseconds(error)
           const cooldown = retryDelay ?? retryAfter ?? RPC_RETRY_BASE_DELAY_MS
-          rpcCooldownUntil = Math.max(rpcCooldownUntil, Date.now() + cooldown)
+          if (logThrottle) {
+            logThrottle.retryAt = Math.max(logThrottle.retryAt, Date.now() + cooldown)
+            logRpcThrottles.set(diagnostics?.endpointKey ?? 'default', logThrottle)
+          } else {
+            rpcCooldownUntil = Math.max(rpcCooldownUntil, Date.now() + cooldown)
+          }
         }
-        if (attempt === RPC_MAX_ATTEMPTS || rangeLimited || !isTransientRpcError(error)) {
+        if (attempt === RPC_MAX_ATTEMPTS || isRangeLimitError(error) || !isTransientRpcError(error)) {
           if (rateLimited) {
             throw new RpcRateLimitError(
               errorText(error),
-              Math.max(rpcCooldownUntil, Date.now() + RPC_RATE_LIMIT_SCAN_COOLDOWN_MS),
+              Math.max(
+                rpcCooldownUntil,
+                logThrottle?.retryAt ?? 0,
+                Date.now() + RPC_RATE_LIMIT_SCAN_COOLDOWN_MS,
+              ),
             )
           }
           throw error
@@ -1113,7 +1210,11 @@ async function requestWithRetry<T>(
           if (rateLimited) {
             throw new RpcRateLimitError(
               errorText(error),
-              Math.max(rpcCooldownUntil, Date.now() + RPC_RATE_LIMIT_SCAN_COOLDOWN_MS),
+              Math.max(
+                rpcCooldownUntil,
+                logThrottle?.retryAt ?? 0,
+                Date.now() + RPC_RATE_LIMIT_SCAN_COOLDOWN_MS,
+              ),
             )
           }
           throw error
@@ -1764,6 +1865,8 @@ async function performOnchainScan(
     throw new Error('A valid ArcSplit contract and payer address are required for analytics.')
   }
 
+  const logsClient = analyticsLogClient(client)
+  const endpointKey = rpcEndpointKey(client, chainId)
   const key = cacheKey(options)
   const memoryCache = forceRescan ? undefined : scanCaches.get(key)
   const cacheRead = readOnchainScanCache(options)
@@ -1969,13 +2072,13 @@ async function performOnchainScan(
     let logs: EventLog[]
     try {
       logs = await requestWithRetry('Reading ArcSplit distribution logs', () =>
-        client.getLogs({
+        logsClient.getLogs({
           address: contractAddress,
           event: distributedEvent,
           args: { payer },
           fromBlock,
           toBlock,
-        }), { method: 'eth_getLogs', contractAddress, fromBlock, toBlock })
+        }), { method: 'eth_getLogs', contractAddress, endpointKey, fromBlock, toBlock })
     } catch (error) {
       if (error instanceof RpcRateLimitError) {
         throw new RpcRateLimitError(
@@ -2301,12 +2404,15 @@ export function scanOnchainDistributions(
   if (options.onProgress) listeners.add(options.onProgress)
   const scanStartedAt = performance.now()
   let promise: Promise<OnchainScanResult>
-  promise = performOnchainScan(client, {
-    ...options,
-    onProgress: (progress) => {
-      for (const listener of listeners) listener(progress)
-    },
-  }).then((result) => {
+  promise = withAnalyticsScanLimit(
+    rpcEndpointKey(client, options.chainId),
+    () => performOnchainScan(client, {
+      ...options,
+      onProgress: (progress) => {
+        for (const listener of listeners) listener(progress)
+      },
+    }),
+  ).then((result) => {
     logAnalyticsTiming('contract_sync_complete', scanStartedAt, {
       verifiedReceiptCount: result.records.length,
       unverifiedReceiptCount: result.unverifiedReceipts?.length ?? 0,
