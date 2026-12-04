@@ -964,7 +964,7 @@ function isRateLimitError(error: unknown): boolean {
 }
 
 function isRangeLimitError(error: unknown): boolean {
-  if (isRateLimitError(error)) return false
+  if (rpcErrorStatus(error) === 429) return false
   const message = errorText(error).toLowerCase()
   return [
     'request exceeds defined limit',
@@ -977,7 +977,6 @@ function isRangeLimitError(error: unknown): boolean {
     'response size',
     'max results',
     'maximum block',
-    'limit exceeded',
   ].some((phrase) => message.includes(phrase))
 }
 
@@ -1092,14 +1091,15 @@ async function requestWithRetry<T>(
       } catch (error) {
         lastError = error
         if (diagnostics) logRpcDiagnostic(diagnostics, attempt, Date.now() - startedAt, error, true)
-        const rateLimited = isRateLimitError(error)
-        const retryDelay = retryDelayMilliseconds(error, attempt)
+        const rangeLimited = isRangeLimitError(error)
+        const rateLimited = !rangeLimited && isRateLimitError(error)
+        const retryDelay = rangeLimited ? undefined : retryDelayMilliseconds(error, attempt)
         if (rateLimited) {
           const retryAfter = retryAfterMilliseconds(error)
           const cooldown = retryDelay ?? retryAfter ?? RPC_RETRY_BASE_DELAY_MS
           rpcCooldownUntil = Math.max(rpcCooldownUntil, Date.now() + cooldown)
         }
-        if (attempt === RPC_MAX_ATTEMPTS || isRangeLimitError(error) || !isTransientRpcError(error)) {
+        if (attempt === RPC_MAX_ATTEMPTS || rangeLimited || !isTransientRpcError(error)) {
           if (rateLimited) {
             throw new RpcRateLimitError(
               errorText(error),

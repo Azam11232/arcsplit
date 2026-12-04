@@ -1525,14 +1525,16 @@ describe('on-chain ArcSplit analytics', () => {
   it('respects Retry-After for rate-limited RPC requests', async () => {
     const address = '0x5757575757575757575757575757575757575757' as Address
     const rateLimitError = new HttpRequestError({
-      details: 'Rate limit exceeded.',
+      details: 'Request exceeds defined limit; rate limit exceeded.',
       status: 429,
       headers: new Headers({ 'Retry-After': '2' }),
       url: 'https://rpc.arc.invalid',
     })
     const requestStartedAt: number[] = []
-    const getLogs = vi.fn(() => {
+    const ranges: Array<{ fromBlock: bigint; toBlock: bigint }> = []
+    const getLogs = vi.fn(({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
       requestStartedAt.push(Date.now())
+      ranges.push({ fromBlock, toBlock })
       return requestStartedAt.length === 1
         ? Promise.reject(rateLimitError)
         : Promise.resolve([])
@@ -1553,10 +1555,14 @@ describe('on-chain ArcSplit analytics', () => {
 
     expect(result.coverage.scannedThroughBlock).toBe(10n)
     expect(getLogs).toHaveBeenCalledTimes(2)
+    expect(ranges).toEqual([
+      { fromBlock: 0n, toBlock: 10n },
+      { fromBlock: 0n, toBlock: 10n },
+    ])
     expect(requestStartedAt[1]! - requestStartedAt[0]!).toBeGreaterThanOrEqual(2_000)
   })
 
-  it('treats the observed message with rate-limit details as a rate error, not a range error', async () => {
+  it('splits a range error that also contains rate-limit details', async () => {
     const address = '0x5959595959595959595959595959595959595959' as Address
     const requests: Array<{ fromBlock: bigint; toBlock: bigint }> = []
     const getLogs = vi.fn(({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
@@ -1585,7 +1591,8 @@ describe('on-chain ArcSplit analytics', () => {
     expect(result.coverage.scannedThroughBlock).toBe(10n)
     expect(requests).toEqual([
       { fromBlock: 0n, toBlock: 10n },
-      { fromBlock: 0n, toBlock: 10n },
+      { fromBlock: 0n, toBlock: 5n },
+      { fromBlock: 6n, toBlock: 10n },
     ])
   })
 
@@ -1617,10 +1624,7 @@ describe('on-chain ArcSplit analytics', () => {
     let latestBlock = 34_538_554n
     let rateLimited = true
     const ranges: Array<{ fromBlock: bigint; toBlock: bigint }> = []
-    const rateLimitError = Object.assign(
-      new Error('Request exceeds defined limit'),
-      { details: 'rate limit exceeded' },
-    )
+    const rateLimitError = new Error('rate limit exceeded')
     const getLogs = vi.fn(({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
       ranges.push({ fromBlock, toBlock })
       return rateLimited ? Promise.reject(rateLimitError) : Promise.resolve([])
