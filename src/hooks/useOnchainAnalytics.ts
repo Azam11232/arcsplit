@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { usePublicClient } from 'wagmi'
 import { ARC_MAINNET_CHAIN_ID, ARC_TESTNET_CHAIN_ID, getArcNetwork } from '@/utils/arcsplit'
 import {
+  readLiveOnchainScanCache,
   readOnchainScanCache,
   scanOnchainDistributions,
 } from '@/utils/onchainAnalytics'
@@ -53,6 +54,9 @@ export type OnchainAnalyticsState =
     progress: OnchainScanProgress
     contracts: OnchainContractScanState[]
     isScanning: boolean
+    verifiedContractCount: number
+    syncError?: boolean
+    unverifiedReceipts?: NonNullable<OnchainScanResult['unverifiedReceipts']>
   }
   | {
     status: 'error'
@@ -107,8 +111,27 @@ function combineSnapshots(
     coverage.deploymentTimestamp === undefined ? [] : [coverage.deploymentTimestamp],
   )
   const records = new Map<string, OnchainDistributionRecord>()
+  const pendingReceipts = new Map<string, NonNullable<OnchainScanResult['pendingReceipts']>[number]>()
+  const unverifiedReceipts = new Map<
+    string,
+    NonNullable<OnchainScanResult['unverifiedReceipts']>[number]
+  >()
   for (const { snapshot } of snapshots) {
     for (const record of snapshot.records) records.set(record.id, record)
+    for (const event of snapshot.pendingReceipts ?? []) {
+      pendingReceipts.set(`${event.transactionHash.toLowerCase()}:${event.logIndex}`, event)
+    }
+    for (const receipt of snapshot.unverifiedReceipts ?? []) {
+      unverifiedReceipts.set(
+        `${receipt.txHash.toLowerCase()}:${receipt.blockNumber}`,
+        receipt,
+      )
+    }
+  }
+  if (unverifiedReceipts.size > 0) {
+    warningMessages.push(
+      `${unverifiedReceipts.size} transaction receipt${unverifiedReceipts.size === 1 ? '' : 's'} remain unverified and are excluded from verified totals; Analytics will retry them during synchronization.`,
+    )
   }
   const combined: OnchainScanResult = {
     records: [...records.values()].sort((first, second) =>
@@ -118,6 +141,8 @@ function combineSnapshots(
           ? 1
           : first.logIndex - second.logIndex,
     ),
+    ...(pendingReceipts.size === 0 ? {} : { pendingReceipts: [...pendingReceipts.values()] }),
+    ...(unverifiedReceipts.size === 0 ? {} : { unverifiedReceipts: [...unverifiedReceipts.values()] }),
     coverage: {
       deploymentBlock: coverages.reduce(
         (minimum, coverage) => coverage.deploymentBlock < minimum ? coverage.deploymentBlock : minimum,
@@ -148,7 +173,9 @@ function aggregateProgress(progresses: readonly OnchainScanProgress[]): OnchainS
       ? 'revalidating'
       : progresses.some((progress) => progress.phase === 'scanning')
         ? 'scanning'
-        : 'verifying'
+        : progresses.some((progress) => progress.phase === 'verifying')
+          ? 'verifying'
+          : 'confirming'
   const phaseProgress = progresses.filter((progress) => progress.phase === phase)
   const fromBlocks = phaseProgress.flatMap((progress) =>
     progress.fromBlock === undefined ? [] : [progress.fromBlock],
@@ -283,12 +310,27 @@ export function useOnchainAnalytics(
     }
 
     const forceRescan = request.contextKey === contextKey && request.forceRescan
+    const cacheReadStartedAt = performance.now()
     const cachedReads = analyticsContractAddresses.map((contractAddress) => readOnchainScanCache({
       chainId: network.chainId,
       networkName: network.name,
       contractAddress,
       payer: accountAddress,
     }))
+    const liveReads = analyticsContractAddresses.map((contractAddress) => readLiveOnchainScanCache({
+      chainId: network.chainId,
+      networkName: network.name,
+      contractAddress,
+      payer: accountAddress,
+    }))
+    const liveCacheContractCount = liveReads.filter((liveRead) => liveRead.snapshot !== undefined).length
+    if (import.meta.env.DEV && liveCacheContractCount > 0) {
+      console.debug('[ArcSplit analytics timing]', {
+        event: 'live_verified_cache_available',
+        durationMs: Math.round((performance.now() - cacheReadStartedAt) * 100) / 100,
+        verifiedContractCount: liveCacheContractCount,
+      })
+    }
     const cached = combineSnapshots(
       cachedReads.map((cachedRead) => cachedRead.snapshot),
       analyticsContractAddresses,
@@ -296,13 +338,14 @@ export function useOnchainAnalytics(
     )
     const staleSnapshot = cached.snapshot
     const staleCacheWarning = cached.warning
-    const contractStates: OnchainContractScanState[] = analyticsContractAddresses.map((contractAddress) => ({
-      contractAddress,
-      status: 'pending',
-    }))
-    const verifiedResults = Array.from(
-      { length: analyticsContractAddresses.length },
-      (): OnchainScanResult | undefined => undefined,
+    const contractStates: OnchainContractScanState[] = analyticsContractAddresses.map(
+      (contractAddress, index): OnchainContractScanState => ({
+        contractAddress,
+        status: liveReads[index]?.snapshot ? 'scanning' : 'pending',
+      }),
+    )
+    const verifiedResults: Array<OnchainScanResult | undefined> = liveReads.map(
+      (liveRead) => liveRead.snapshot,
     )
     let currentProgress = { ...initialProgress }
     const publishScanProgress = () => {
@@ -318,9 +361,11 @@ export function useOnchainAnalytics(
       )
 
       if (combinedVerified && isScanning) {
-        const verifiedCount = contracts.filter((contract) => contract.status === 'verified').length
+        const verifiedCount = verifiedResults.filter((result) => result !== undefined).length
         const pending = contracts
-          .filter((contract) => contract.status === 'pending' || contract.status === 'scanning')
+          .filter((contract, index) =>
+            !verifiedResults[index] && (contract.status === 'pending' || contract.status === 'scanning'),
+          )
           .map((contract) => contract.contractAddress)
         const failed = contracts
           .filter((contract) => contract.status === 'failed')
@@ -338,13 +383,20 @@ export function useOnchainAnalytics(
             ? { scannedThroughHash: combinedVerified.coverage.scannedThroughHash }
             : {}),
           warning: [
-            `Verified results from ${verifiedCount} of ${analyticsContractAddresses.length} configured contracts.`,
+            `Verified data is available for ${verifiedCount} of ${analyticsContractAddresses.length} configured contracts while synchronization continues.`,
             ...(pending.length ? [`Still scanning: ${pending.join(', ')}.`] : []),
             ...(failed.length ? [`Failed: ${failed.join('; ')}.`] : []),
+            ...(combinedVerified.unverifiedReceipts?.length
+              ? [`${combinedVerified.unverifiedReceipts.length} transaction receipt(s) remain unverified and are excluded from verified totals.`]
+              : []),
           ].join(' '),
           progress: currentProgress,
           contracts,
           isScanning: true,
+          verifiedContractCount: verifiedCount,
+          ...(combinedVerified.unverifiedReceipts?.length
+            ? { unverifiedReceipts: combinedVerified.unverifiedReceipts }
+            : {}),
         })
         return
       }
@@ -358,25 +410,65 @@ export function useOnchainAnalytics(
         ...(staleCacheWarning ? { cacheWarning: staleCacheWarning } : {}),
       })
     }
-    setState({
-      status: 'loading',
-      contextKey,
-      progress: { ...initialProgress },
-      contracts: contractStates.map((contract) => ({ ...contract })),
-      ...(staleSnapshot ? { snapshot: staleSnapshot } : {}),
-      ...(staleCacheWarning ? { cacheWarning: staleCacheWarning } : {}),
-    })
-    if (!publicClient || publicClient.chain?.id !== chainId) {
+    const preserveLiveSnapshot = (warning: string): boolean => {
+      const liveSnapshot = combineSnapshots(
+        verifiedResults,
+        analyticsContractAddresses,
+        [],
+        false,
+      ).snapshot
+      if (!liveSnapshot) return false
       setState({
-        status: 'error',
+        status: 'partial',
         contextKey,
-        message: `No read-only RPC client is available for ${network.name}.`,
+        records: liveSnapshot.records,
+        deploymentBlock: liveSnapshot.coverage.deploymentBlock,
+        ...(liveSnapshot.coverage.deploymentTimestamp === undefined
+          ? {}
+          : { deploymentTimestamp: liveSnapshot.coverage.deploymentTimestamp }),
+        scannedThroughBlock: liveSnapshot.coverage.scannedThroughBlock,
+        ...(liveSnapshot.coverage.scannedThroughHash
+          ? { scannedThroughHash: liveSnapshot.coverage.scannedThroughHash }
+          : {}),
+        warning,
+        progress: currentProgress,
+        contracts: contractStates.map((contract) => ({ ...contract })),
+        isScanning: false,
+        verifiedContractCount: verifiedResults.filter((result) => result !== undefined).length,
+        syncError: true,
+        ...(liveSnapshot.unverifiedReceipts?.length
+          ? { unverifiedReceipts: liveSnapshot.unverifiedReceipts }
+          : {}),
+      })
+      return true
+    }
+    if (verifiedResults.some((result) => result !== undefined)) {
+      publishScanProgress()
+    } else {
+      setState({
+        status: 'loading',
+        contextKey,
+        progress: { ...initialProgress },
+        contracts: contractStates.map((contract) => ({ ...contract })),
         ...(staleSnapshot ? { snapshot: staleSnapshot } : {}),
         ...(staleCacheWarning ? { cacheWarning: staleCacheWarning } : {}),
       })
+    }
+    if (!publicClient || publicClient.chain?.id !== chainId) {
+      const message = `No read-only RPC client is available for ${network.name}.`
+      if (!preserveLiveSnapshot(`${message} Previously verified results are preserved.`)) {
+        setState({
+          status: 'error',
+          contextKey,
+          message,
+          ...(staleSnapshot ? { snapshot: staleSnapshot } : {}),
+          ...(staleCacheWarning ? { cacheWarning: staleCacheWarning } : {}),
+        })
+      }
       return () => { active = false }
     }
 
+    const synchronizationStartedAt = performance.now()
     void scanContractSet(publicClient, {
       chainId,
       networkName: network.name,
@@ -416,11 +508,24 @@ export function useOnchainAnalytics(
       },
     }).then((combined) => {
       if (!active) return
-      if (!combined.snapshot) {
-        throw new Error(combined.warning ?? 'ArcSplit analytics scans returned no verified snapshot.')
+      if (import.meta.env.DEV) {
+        console.debug('[ArcSplit analytics timing]', {
+          event: 'contract_set_sync_complete',
+          durationMs: Math.round((performance.now() - synchronizationStartedAt) * 100) / 100,
+          contractCount: analyticsContractAddresses.length,
+          failedContractCount: contractStates.filter((contract) => contract.status === 'failed').length,
+        })
       }
-      const result = combined.snapshot
-      if (combined.warning?.includes('Missing successful analytics data')) {
+      const liveSnapshot = combineSnapshots(
+        verifiedResults,
+        analyticsContractAddresses,
+        [],
+        false,
+      ).snapshot
+      const result = liveSnapshot ?? combined.snapshot
+      if (!result) throw new Error(combined.warning ?? 'ArcSplit analytics scans returned no verified snapshot.')
+      const hasUnverifiedReceipts = (result.unverifiedReceipts?.length ?? 0) > 0
+      if (combined.warning?.includes('Missing successful analytics data') || hasUnverifiedReceipts) {
         setState({
           status: 'partial',
           contextKey,
@@ -431,10 +536,18 @@ export function useOnchainAnalytics(
             : { deploymentTimestamp: result.coverage.deploymentTimestamp }),
           scannedThroughBlock: result.coverage.scannedThroughBlock,
           ...(result.coverage.scannedThroughHash ? { scannedThroughHash: result.coverage.scannedThroughHash } : {}),
-          warning: combined.warning,
+          warning: combined.warning
+            ?? 'Some transaction receipts are unavailable. Those records remain unverified and are excluded from totals.',
           progress: currentProgress,
           contracts: contractStates.map((contract) => ({ ...contract })),
           isScanning: false,
+          verifiedContractCount: verifiedResults.filter((snapshot) => snapshot !== undefined).length,
+          ...(combined.warning?.includes('Missing successful analytics data')
+            ? { syncError: true }
+            : {}),
+          ...(result.unverifiedReceipts?.length
+            ? { unverifiedReceipts: result.unverifiedReceipts }
+            : {}),
         })
         return
       }
@@ -454,10 +567,19 @@ export function useOnchainAnalytics(
       })
     }).catch((error: unknown) => {
       if (!active) return
+      if (import.meta.env.DEV) {
+        console.debug('[ArcSplit analytics timing]', {
+          event: 'contract_set_sync_failed',
+          durationMs: Math.round((performance.now() - synchronizationStartedAt) * 100) / 100,
+          contractCount: analyticsContractAddresses.length,
+        })
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      if (preserveLiveSnapshot(`Synchronization failed: ${message} Previously verified results are preserved.`)) return
       setState({
         status: 'error',
         contextKey,
-        message: error instanceof Error ? error.message : String(error),
+        message,
         ...(staleSnapshot ? { snapshot: staleSnapshot } : {}),
         ...(staleCacheWarning ? { cacheWarning: staleCacheWarning } : {}),
       })

@@ -1,12 +1,15 @@
 import {
+  createPublicClient,
   decodeEventLog,
   getAddress,
+  http,
   isAddress,
   parseAbiItem,
+  TransactionReceiptNotFoundError,
   toEventSelector,
 } from 'viem'
 import type { Address, Hash, Hex, PublicClient } from 'viem'
-import { getArcNetwork } from './arcsplit'
+import { ARC_MAINNET_CHAIN_ID, getArcNetwork } from './arcsplit'
 import type { SplitHistoryEntry } from './splitStorage'
 import { redactTelemetryText } from './telemetrySecurity'
 
@@ -19,15 +22,21 @@ const recipientPayoutEvent = parseAbiItem(
 const distributedTopic = toEventSelector(distributedEvent)
 const recipientPayoutTopic = toEventSelector(recipientPayoutEvent)
 
-const LOG_BLOCK_RANGE = 10_000n
+const INITIAL_LOG_BLOCK_RANGE = 1_000n
+const MAX_LOG_BLOCK_RANGE = 10_000n
 const RECEIPT_CONCURRENCY = 4
 const RPC_MAX_CONCURRENT_REQUESTS = 1
-const RPC_MIN_LOG_REQUEST_INTERVAL_MS = 300
+const RPC_MIN_REQUEST_INTERVAL_MS = 300
 const RPC_TIMEOUT_MS = 12_000
 const RPC_RETRY_BASE_DELAY_MS = 250
 const RPC_RETRY_MAX_DELAY_MS = 8_000
-const RPC_RETRY_AFTER_MAX_MS = 60_000
+const RPC_RATE_LIMIT_RETRY_BASE_DELAY_MS = 1_000
+const RPC_RATE_LIMIT_RETRY_MAX_DELAY_MS = 30_000
 const RPC_MAX_ATTEMPTS = 4
+const RPC_RATE_LIMIT_SCAN_COOLDOWN_MS = 5_000
+const RECEIPT_RETRY_BASE_COOLDOWN_MS = 60_000
+const RECEIPT_RETRY_MAX_COOLDOWN_MS = 30 * 60_000
+const RECEIPT_RETRY_MAX_ATTEMPTS = 6
 const CACHE_VERSION = 2
 const CACHE_PREFIX = 'arcsplit:onchain-analytics'
 
@@ -38,6 +47,16 @@ type EventLog = {
   logIndex: number | null
   removed?: boolean
   transactionHash: Hash | null
+  data: Hex
+  topics: [Hex, ...Hex[]]
+}
+
+interface PendingReceiptEvent {
+  address: Address
+  blockNumber: bigint
+  blockHash: Hash
+  logIndex: number
+  transactionHash: Hash
   data: Hex
   topics: [Hex, ...Hex[]]
 }
@@ -76,7 +95,7 @@ export interface OnchainDistributionRecord {
 }
 
 export interface OnchainScanProgress {
-  phase: 'discovering' | 'revalidating' | 'scanning' | 'verifying'
+  phase: 'discovering' | 'revalidating' | 'scanning' | 'verifying' | 'confirming'
   fromBlock?: bigint
   toBlock?: bigint
   blocksScanned: bigint
@@ -87,6 +106,13 @@ export interface OnchainScanProgress {
 
 export interface OnchainScanResult {
   records: OnchainDistributionRecord[]
+  unverifiedReceipts?: Array<{
+    txHash: Hash
+    blockNumber: bigint
+    message: string
+  }>
+  pendingReceipts?: PendingReceiptEvent[]
+  adaptiveBlockRange?: bigint
   coverage: {
     deploymentBlock: bigint
     deploymentTimestamp?: number
@@ -117,17 +143,35 @@ interface WalletScanCache {
   deploymentTimestamp?: number
   scannedThroughBlock: bigint
   scannedThroughHash: Hash
+  adaptiveBlockRange: bigint
   records: OnchainDistributionRecord[]
+  pendingRecords: OnchainDistributionRecord[]
+  pendingReceipts: PendingReceiptEvent[]
+  receiptRetryStates: Map<string, ReceiptRetryState>
+}
+
+interface ReceiptRetryState {
+  attempts: number
+  retryAfter: number
 }
 
 export interface OnchainCacheReadResult {
   snapshot?: OnchainScanResult
   warning?: string
+  receiptRetryStates?: Map<string, ReceiptRetryState>
 }
 
 class CachedRecordVerificationError extends Error {}
+class ReceiptLookupUnavailableError extends Error {}
+class RpcRateLimitError extends Error {
+  constructor(message: string, readonly retryAt: number) {
+    super(message)
+    this.name = 'RpcRateLimitError'
+  }
+}
 
 const liveVerifiedDistributionRecords = new WeakSet<object>()
+const fallbackReceiptClients = new WeakMap<object, PublicClient[]>()
 
 export function isLiveVerifiedDistributionRecord(record: OnchainDistributionRecord): boolean {
   return liveVerifiedDistributionRecords.has(record)
@@ -142,8 +186,19 @@ const deploymentBlocks = new Map<string, bigint>()
 const scanCaches = new Map<string, WalletScanCache>()
 let activeRpcRequests = 0
 const queuedRpcRequests: Array<() => void> = []
-let nextLogRequestAt = 0
+let nextRpcRequestAt = 0
 let rpcCooldownUntil = 0
+interface LogRpcThrottle {
+  retryAt: number
+  nextRequestAt: number
+  consecutiveRateLimits: number
+}
+const logRpcThrottles = new Map<string, LogRpcThrottle>()
+const analyticsLogClients = new WeakMap<object, PublicClient>()
+const analyticsScanTails = new Map<string, Promise<void>>()
+const fallbackRpcEndpointKeys = new WeakMap<object, string>()
+let nextFallbackRpcEndpointId = 0
+const rateLimitedScanCooldowns = new Map<string, { retryAt: number; message: string }>()
 const scanJobs = new Map<string, {
   promise: Promise<OnchainScanResult>
   listeners: Set<(progress: OnchainScanProgress) => void>
@@ -152,6 +207,49 @@ const scanJobs = new Map<string, {
 
 function normalizedAddress(address: string): string {
   return address.toLowerCase()
+}
+
+function rpcEndpointUrl(client: PublicClient): string | undefined {
+  return client.transport?.url ?? client.transport?.value?.url
+    ?? client.chain?.rpcUrls.default.http[0]
+}
+
+function rpcEndpointKey(client: PublicClient, chainId: number): string {
+  const url = rpcEndpointUrl(client)
+  if (url) return url
+
+  let endpoint = fallbackRpcEndpointKeys.get(client)
+  if (!endpoint) {
+    endpoint = `chain:${client.chain?.id ?? chainId}:client:${nextFallbackRpcEndpointId}`
+    nextFallbackRpcEndpointId += 1
+    fallbackRpcEndpointKeys.set(client, endpoint)
+  }
+  return endpoint
+}
+
+function analyticsLogClient(client: PublicClient): PublicClient {
+  const cached = analyticsLogClients.get(client)
+  if (cached) return cached
+
+  const url = rpcEndpointUrl(client)
+  if (!url || !client.chain || client.transport?.type !== 'http') return client
+
+  const logClient = createPublicClient({
+    chain: client.chain,
+    transport: http(url, { retryCount: 0, timeout: RPC_TIMEOUT_MS }),
+  })
+  analyticsLogClients.set(client, logClient)
+  return logClient
+}
+
+function withAnalyticsScanLimit<T>(endpoint: string, scan: () => Promise<T>): Promise<T> {
+  const previous = analyticsScanTails.get(endpoint) ?? Promise.resolve()
+  const current = previous.catch(() => undefined).then(scan)
+  const tail = current.then(() => undefined, () => undefined)
+  analyticsScanTails.set(endpoint, tail)
+  return current.finally(() => {
+    if (analyticsScanTails.get(endpoint) === tail) analyticsScanTails.delete(endpoint)
+  })
 }
 
 function isHash(value: unknown): value is Hash {
@@ -252,6 +350,140 @@ function validateCachedRecord(
   }
 }
 
+function readReceiptRetryStates(value: unknown): Map<string, ReceiptRetryState> {
+  const states = new Map<string, ReceiptRetryState>()
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return states
+
+  const now = Date.now()
+  for (const [hash, entry] of Object.entries(value)) {
+    if (!isHash(hash) || !entry || typeof entry !== 'object') continue
+    const state = entry as Record<string, unknown>
+    if (
+      typeof state.attempts !== 'number'
+      || !Number.isSafeInteger(state.attempts)
+      || state.attempts < 1
+      || typeof state.retryAfter !== 'number'
+      || !Number.isSafeInteger(state.retryAfter)
+      || state.retryAfter < 0
+    ) continue
+
+    states.set(hash.toLowerCase(), {
+      attempts: Math.min(state.attempts, RECEIPT_RETRY_MAX_ATTEMPTS),
+      retryAfter: Math.min(state.retryAfter, now + RECEIPT_RETRY_MAX_COOLDOWN_MS),
+    })
+  }
+  return states
+}
+
+function receiptRetryState(
+  states: Map<string, ReceiptRetryState>,
+  hash: Hash,
+): ReceiptRetryState | undefined {
+  return states.get(hash.toLowerCase())
+}
+
+function receiptRetryIsDue(states: Map<string, ReceiptRetryState>, hash: Hash): boolean {
+  const state = receiptRetryState(states, hash)
+  return state === undefined || state.retryAfter <= Date.now()
+}
+
+function recordReceiptLookupFailure(states: Map<string, ReceiptRetryState>, hash: Hash): void {
+  const previous = receiptRetryState(states, hash)
+  if (previous && previous.retryAfter > Date.now()) return
+
+  const attempts = Math.min(
+    (previous?.attempts ?? 0) + 1,
+    RECEIPT_RETRY_MAX_ATTEMPTS,
+  )
+  const baseDelay = Math.min(
+    RECEIPT_RETRY_MAX_COOLDOWN_MS,
+    RECEIPT_RETRY_BASE_COOLDOWN_MS * (2 ** (attempts - 1)),
+  )
+  const delay = Math.min(
+    RECEIPT_RETRY_MAX_COOLDOWN_MS,
+    Math.floor(baseDelay * (0.75 + Math.random() * 0.5)),
+  )
+  states.set(hash.toLowerCase(), { attempts, retryAfter: Date.now() + delay })
+}
+
+function receiptRetryMessage(retryAfter: number): string {
+  return `Receipt lookup is cooling down after a temporary RPC failure; retry after ${new Date(retryAfter).toISOString()}.`
+}
+
+function pendingReceiptKey(event: PendingReceiptEvent): string {
+  return `${event.transactionHash.toLowerCase()}:${event.logIndex}`
+}
+
+function toPendingReceiptEvent(log: EventLog): PendingReceiptEvent {
+  if (
+    log.blockNumber === null
+    || log.blockHash === null
+    || log.logIndex === null
+    || !log.transactionHash
+  ) {
+    throw new Error('An ArcSplit event is missing its receipt reference.')
+  }
+  return {
+    address: log.address,
+    blockNumber: log.blockNumber,
+    blockHash: log.blockHash,
+    logIndex: log.logIndex,
+    transactionHash: log.transactionHash,
+    data: log.data,
+    topics: log.topics,
+  }
+}
+
+function validatePendingReceipt(
+  value: unknown,
+  options: Pick<OnchainScanOptions, 'contractAddress' | 'payer'>,
+  deploymentBlock: bigint,
+  scannedThroughBlock: bigint,
+): PendingReceiptEvent | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const event = value as Record<string, unknown>
+  if (
+    typeof event.address !== 'string'
+    || !isAddress(event.address)
+    || normalizedAddress(event.address) !== normalizedAddress(options.contractAddress)
+    || !isDecimal(event.blockNumber)
+    || !isHash(event.blockHash)
+    || typeof event.logIndex !== 'number'
+    || !Number.isSafeInteger(event.logIndex)
+    || event.logIndex < 0
+    || !isHash(event.transactionHash)
+    || typeof event.data !== 'string'
+    || !/^0x(?:[0-9a-f]{2})*$/i.test(event.data)
+    || !Array.isArray(event.topics)
+  ) return undefined
+
+  const blockNumber = BigInt(event.blockNumber)
+  if (blockNumber < deploymentBlock || blockNumber > scannedThroughBlock) return undefined
+  const [signature, ...indexedTopics] = event.topics
+  if (!isHash(signature) || !indexedTopics.every(isHash)) return undefined
+  const topics: [Hex, ...Hex[]] = [signature, ...indexedTopics]
+  try {
+    const decoded = decodeEventLog({
+      abi: [distributedEvent],
+      data: event.data as Hex,
+      topics,
+    })
+    if (normalizedAddress(decoded.args.payer) !== normalizedAddress(options.payer)) return undefined
+  } catch {
+    return undefined
+  }
+
+  return {
+    address: getAddress(event.address),
+    blockNumber,
+    blockHash: event.blockHash,
+    logIndex: event.logIndex,
+    transactionHash: event.transactionHash,
+    data: event.data as Hex,
+    topics,
+  }
+}
+
 export function readOnchainScanCache(
   options: Pick<OnchainScanOptions, 'chainId' | 'contractAddress' | 'networkName' | 'payer'>,
   storage: Storage | undefined = browserStorage(),
@@ -294,6 +526,12 @@ export function readOnchainScanCache(
       && deploymentTimestamp > 0
       ? deploymentTimestamp
       : undefined
+    const storedBlockRange = isDecimal(envelope.adaptiveBlockRange)
+      ? BigInt(envelope.adaptiveBlockRange)
+      : INITIAL_LOG_BLOCK_RANGE
+    const adaptiveBlockRange = storedBlockRange >= 1n && storedBlockRange <= MAX_LOG_BLOCK_RANGE
+      ? storedBlockRange
+      : INITIAL_LOG_BLOCK_RANGE
 
     const records: OnchainDistributionRecord[] = []
     const recordIds = new Set<string>()
@@ -303,10 +541,31 @@ export function readOnchainScanCache(
       recordIds.add(record.id)
       records.push(record)
     }
+    const storedPendingReceipts = envelope.pendingReceipts ?? []
+    if (!Array.isArray(storedPendingReceipts)) throw new Error('Invalid cached receipt retry list.')
+    const pendingReceipts = storedPendingReceipts.map((item) =>
+      validatePendingReceipt(item, options, deploymentBlock, scannedThroughBlock),
+    )
+    if (pendingReceipts.some((event) => !event)) throw new Error('Invalid cached receipt retry event.')
+    const validPendingReceipts = pendingReceipts.filter(
+      (event): event is PendingReceiptEvent => event !== undefined,
+    )
+    const receiptRetryStates = readReceiptRetryStates(envelope.receiptRetryStates)
 
     return {
       snapshot: {
         records,
+        ...(validPendingReceipts.length === 0
+          ? {}
+          : {
+            pendingReceipts: validPendingReceipts,
+            unverifiedReceipts: validPendingReceipts.map((event) => ({
+              txHash: event.transactionHash,
+              blockNumber: event.blockNumber,
+              message: 'A transaction receipt is unavailable; Analytics will retry it during synchronization.',
+            })),
+          }),
+        adaptiveBlockRange,
         coverage: {
           deploymentBlock,
           ...(validDeploymentTimestamp === undefined ? {} : { deploymentTimestamp: validDeploymentTimestamp }),
@@ -314,6 +573,7 @@ export function readOnchainScanCache(
           scannedThroughHash: envelope.scannedThroughHash,
         },
       },
+      receiptRetryStates,
       ...(deploymentTimestamp !== undefined && validDeploymentTimestamp === undefined
         ? { warning: 'The cached contract start date was invalid and will be re-derived during scanning.' }
         : {}),
@@ -328,9 +588,49 @@ export function readOnchainScanCache(
   }
 }
 
+export function readLiveOnchainScanCache(
+  options: Pick<OnchainScanOptions, 'chainId' | 'contractAddress' | 'networkName' | 'payer'>,
+): OnchainCacheReadResult {
+  const cached = scanCaches.get(cacheKey(options))
+  if (!cached || cached.records.some((record) => !isLiveVerifiedDistributionRecord(record))) return {}
+
+  return {
+    snapshot: {
+      records: cached.records,
+      ...(cached.pendingRecords.length === 0 && cached.pendingReceipts.length === 0
+        ? {}
+        : {
+          unverifiedReceipts: [
+            ...cached.pendingRecords.map((record) => ({
+              txHash: record.txHash,
+              blockNumber: record.blockNumber,
+              message: 'A transaction receipt is unavailable; Analytics will retry it during synchronization.',
+            })),
+            ...cached.pendingReceipts.map((event) => ({
+              txHash: event.transactionHash,
+              blockNumber: event.blockNumber,
+              message: 'A transaction receipt is unavailable; Analytics will retry it during synchronization.',
+            })),
+          ],
+          pendingReceipts: cached.pendingReceipts,
+        }),
+      adaptiveBlockRange: cached.adaptiveBlockRange,
+      coverage: {
+        deploymentBlock: cached.deploymentBlock,
+        ...(cached.deploymentTimestamp === undefined
+          ? {}
+          : { deploymentTimestamp: cached.deploymentTimestamp }),
+        scannedThroughBlock: cached.scannedThroughBlock,
+        scannedThroughHash: cached.scannedThroughHash,
+      },
+    },
+  }
+}
+
 function persistOnchainScanCache(
   options: Pick<OnchainScanOptions, 'chainId' | 'contractAddress' | 'payer'>,
   snapshot: OnchainScanResult,
+  receiptRetryStates: Map<string, ReceiptRetryState>,
 ): string | undefined {
   const storage = browserStorage()
   if (!storage) return 'Browser storage is unavailable; this scan will not persist between visits.'
@@ -350,10 +650,16 @@ function persistOnchainScanCache(
         : { deploymentTimestamp: snapshot.coverage.deploymentTimestamp }),
       scannedThroughBlock: scannedThroughBlock.toString(),
       scannedThroughHash,
+      adaptiveBlockRange: (snapshot.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE).toString(),
       records: snapshot.records.map((record) => ({
         ...record,
         blockNumber: record.blockNumber.toString(),
       })),
+      pendingReceipts: (snapshot.pendingReceipts ?? []).map((event) => ({
+        ...event,
+        blockNumber: event.blockNumber.toString(),
+      })),
+      receiptRetryStates: Object.fromEntries(receiptRetryStates),
     }))
     return undefined
   } catch {
@@ -366,7 +672,10 @@ function errorText(error: unknown): string {
   let current: unknown = error
   for (let depth = 0; depth < 4 && current; depth += 1) {
     if (current instanceof Error) {
-      parts.push(current.message)
+      const record = current as Error & { shortMessage?: unknown; details?: unknown }
+      for (const key of ['shortMessage', 'details', 'message'] as const) {
+        if (typeof record[key] === 'string') parts.push(record[key])
+      }
       current = 'cause' in current ? current.cause : undefined
     } else if (typeof current === 'object') {
       const record = current as Record<string, unknown>
@@ -382,7 +691,228 @@ function errorText(error: unknown): string {
   return parts.filter((part) => part.trim()).join(' | ') || 'Unknown RPC error.'
 }
 
-async function withRpcRequestLimit<T>(request: () => Promise<T>): Promise<T> {
+function getReceiptClients(client: PublicClient): PublicClient[] {
+  const cached = fallbackReceiptClients.get(client)
+  if (cached) return cached
+
+  const chain = client.chain
+  const urls = chain?.rpcUrls.default.http ?? []
+  const clients = [
+    client,
+    ...urls.slice(1).map((url) => createPublicClient({
+      chain,
+      transport: http(url, { retryCount: 0, timeout: RPC_TIMEOUT_MS }),
+    })),
+  ]
+  fallbackReceiptClients.set(client, clients)
+  return clients
+}
+
+function isBatchUnsupportedError(error: unknown): boolean {
+  const message = errorText(error).toLowerCase()
+  return message.includes('invalid request')
+    || (message.includes('batch')
+      && (message.includes('unsupported') || message.includes('not supported')))
+}
+
+async function getTransactionReceiptWithFallback(
+  client: PublicClient,
+  hash: Hash,
+  contractAddress: Address,
+): Promise<Awaited<ReturnType<PublicClient['getTransactionReceipt']>>> {
+  const providers = getReceiptClients(client)
+  const failures: string[] = []
+  for (const provider of providers) {
+    try {
+      return await requestWithRetry(
+        'Reading an ArcSplit transaction receipt',
+        () => provider.getTransactionReceipt({ hash }),
+        { method: 'eth_getTransactionReceipt', contractAddress },
+      )
+    } catch (error) {
+      failures.push(redactTelemetryText(errorText(error)))
+    }
+  }
+
+  throw new ReceiptLookupUnavailableError(
+    `Receipt ${hash} is unavailable from ${providers.length} configured Arc RPC endpoint(s). ${failures.join(' | ')}`,
+  )
+}
+
+type ReceiptBatchOutcome =
+  | { receipt: Awaited<ReturnType<PublicClient['getTransactionReceipt']>> }
+  | { error: ReceiptLookupUnavailableError }
+
+async function getTransactionReceiptsWithFallback(
+  client: PublicClient,
+  hashes: Hash[],
+  contractAddress: Address,
+): Promise<Map<string, ReceiptBatchOutcome>> {
+  const uniqueHashes = [...new Map(hashes.map((hash) => [hash.toLowerCase(), hash])).values()]
+  const receipts = new Map<string, Awaited<ReturnType<PublicClient['getTransactionReceipt']>>>()
+  const failures = new Map<string, unknown>()
+  const pending = new Set(uniqueHashes)
+
+  try {
+    await requestWithRetry(
+      'Reading ArcSplit transaction receipts',
+      async () => {
+        const batchHashes = [...pending]
+        const outcomes = await Promise.allSettled(
+          batchHashes.map((hash) => client.getTransactionReceipt({ hash })),
+        )
+        let retryError: unknown
+
+        outcomes.forEach((outcome, index) => {
+          const hash = batchHashes[index]
+          if (!hash) return
+          if (outcome.status === 'fulfilled') {
+            receipts.set(hash.toLowerCase(), outcome.value)
+            pending.delete(hash)
+            failures.delete(hash.toLowerCase())
+          } else {
+            failures.set(hash.toLowerCase(), outcome.reason)
+            if (isTransientRpcError(outcome.reason)) retryError ??= outcome.reason
+            else if (!isBatchUnsupportedError(outcome.reason)) pending.delete(hash)
+          }
+        })
+
+        if (retryError !== undefined) {
+          throw retryError instanceof Error ? retryError : new Error(errorText(retryError))
+        }
+      },
+      {
+        method: 'eth_getTransactionReceipt',
+        contractAddress,
+        batchSize: uniqueHashes.length,
+      },
+    )
+  } catch (error) {
+    for (const hash of pending) {
+      if (!failures.has(hash.toLowerCase())) failures.set(hash.toLowerCase(), error)
+    }
+  }
+
+  for (const hash of [...pending]) {
+    if (!isBatchUnsupportedError(failures.get(hash.toLowerCase()))) continue
+    try {
+      const receipt = await requestWithRetry(
+        'Reading an ArcSplit transaction receipt without batching',
+        () => client.getTransactionReceipt({ hash }),
+        { method: 'eth_getTransactionReceipt', contractAddress },
+      )
+      receipts.set(hash.toLowerCase(), receipt)
+      failures.delete(hash.toLowerCase())
+      pending.delete(hash)
+    } catch (error) {
+      failures.set(hash.toLowerCase(), error)
+    }
+  }
+
+  const fallbackProviders = getReceiptClients(client).slice(1)
+  for (const hash of pending) {
+    for (const provider of fallbackProviders) {
+      try {
+        const receipt = await requestWithRetry(
+          'Reading an ArcSplit transaction receipt',
+          () => provider.getTransactionReceipt({ hash }),
+          { method: 'eth_getTransactionReceipt', contractAddress },
+        )
+        receipts.set(hash.toLowerCase(), receipt)
+        failures.delete(hash.toLowerCase())
+        break
+      } catch (error) {
+        failures.set(hash.toLowerCase(), error)
+      }
+    }
+  }
+
+  const outcomes = new Map<string, ReceiptBatchOutcome>()
+  for (const hash of uniqueHashes) {
+    const key = hash.toLowerCase()
+    const receipt = receipts.get(key)
+    if (receipt) {
+      outcomes.set(key, { receipt })
+      continue
+    }
+    const failure = failures.get(key)
+    outcomes.set(key, {
+      error: new ReceiptLookupUnavailableError(
+        `Receipt ${hash} is unavailable from ${fallbackProviders.length + 1} configured Arc RPC endpoint(s). ${redactTelemetryText(errorText(failure))}`,
+      ),
+    })
+  }
+  return outcomes
+}
+
+type ReceiptRequestCache = Map<string, ReturnType<typeof getTransactionReceiptWithFallback>>
+type BlockRequestCache = Map<bigint, Promise<{ timestamp: bigint; hash: Hash }>>
+
+function cachedReceiptRequest(
+  requests: ReceiptRequestCache,
+  client: PublicClient,
+  hash: Hash,
+  contractAddress: Address,
+): ReturnType<typeof getTransactionReceiptWithFallback> {
+  const key = hash.toLowerCase()
+  let request = requests.get(key)
+  if (!request) {
+    request = getTransactionReceiptWithFallback(client, hash, contractAddress)
+    requests.set(key, request)
+  }
+  return request
+}
+
+async function cachedReceiptBatchRequest(
+  requests: ReceiptRequestCache,
+  client: PublicClient,
+  hashes: Hash[],
+  contractAddress: Address,
+  chainId: number,
+): Promise<void> {
+  if (chainId !== ARC_MAINNET_CHAIN_ID) return
+
+  const missingHashes = [...new Map(hashes
+    .filter((hash) => !requests.has(hash.toLowerCase()))
+    .map((hash) => [hash.toLowerCase(), hash])).values()]
+  if (missingHashes.length === 0) return
+
+  const outcomes = await getTransactionReceiptsWithFallback(client, missingHashes, contractAddress)
+  for (const hash of missingHashes) {
+    const outcome = outcomes.get(hash.toLowerCase())
+    if (!outcome) {
+      throw new Error('The Arc RPC returned no result for a batched receipt request.')
+    }
+    requests.set(hash.toLowerCase(), Promise.resolve(outcome).then((result) => {
+      if ('error' in result) throw result.error
+      return result.receipt
+    }))
+  }
+}
+
+function cachedBlockRequest(
+  requests: BlockRequestCache,
+  client: PublicClient,
+  blockNumber: bigint,
+  contractAddress: Address,
+  operation: string,
+): Promise<{ timestamp: bigint; hash: Hash }> {
+  let request = requests.get(blockNumber)
+  if (!request) {
+    request = requestWithRetry(operation, () =>
+      client.getBlock({ blockNumber }),
+    {
+      method: 'eth_getBlockByNumber',
+      contractAddress,
+      blockNumber,
+    }).then(({ timestamp, hash }) => ({ timestamp, hash }))
+    requests.set(blockNumber, request)
+  }
+  return request
+}
+
+async function withRpcRequestLimit<T>(request: (contended: boolean) => Promise<T>): Promise<T> {
+  let contended = false
   await new Promise<void>((resolve) => {
     if (activeRpcRequests < RPC_MAX_CONCURRENT_REQUESTS) {
       activeRpcRequests += 1
@@ -390,30 +920,37 @@ async function withRpcRequestLimit<T>(request: () => Promise<T>): Promise<T> {
     } else {
       queuedRpcRequests.push(() => {
         activeRpcRequests += 1
+        contended = true
         resolve()
       })
     }
   })
 
   try {
-    return await request()
+    return await request(contended)
   } finally {
     activeRpcRequests -= 1
     queuedRpcRequests.shift()?.()
   }
 }
 
-async function waitForRpcRequestStart(method: string | undefined): Promise<void> {
+async function waitForRpcRequestStart(
+  contended: boolean,
+  logThrottle?: LogRpcThrottle,
+): Promise<void> {
   const now = Date.now()
-  const isLogRequest = method === 'eth_getLogs'
   const startAt = Math.max(
     rpcCooldownUntil,
-    isLogRequest ? nextLogRequestAt : 0,
+    logThrottle?.retryAt ?? 0,
+    logThrottle?.nextRequestAt ?? 0,
+    contended ? nextRpcRequestAt : now,
   )
   if (startAt > now) {
     await new Promise((resolve) => setTimeout(resolve, startAt - now))
   }
-  if (isLogRequest) nextLogRequestAt = Date.now() + RPC_MIN_LOG_REQUEST_INTERVAL_MS
+  const startedAt = Date.now()
+  if (logThrottle) logThrottle.nextRequestAt = startedAt + RPC_MIN_REQUEST_INTERVAL_MS
+  nextRpcRequestAt = startedAt + RPC_MIN_REQUEST_INTERVAL_MS
 }
 
 function rpcErrorStatus(error: unknown): number | undefined {
@@ -465,13 +1002,18 @@ function retryAfterMilliseconds(error: unknown): number | undefined {
   return undefined
 }
 
-function retryDelayMilliseconds(error: unknown, attempt: number): number | undefined {
+function retryDelayMilliseconds(
+  error: unknown,
+  attempt: number,
+  rateLimitAttempt = attempt,
+): number | undefined {
   const retryAfter = retryAfterMilliseconds(error)
-  if (retryAfter !== undefined && retryAfter > RPC_RETRY_AFTER_MAX_MS) return undefined
 
+  const rateLimited = isRateLimitError(error)
   const backoff = Math.min(
-    RPC_RETRY_MAX_DELAY_MS,
-    RPC_RETRY_BASE_DELAY_MS * (2 ** (attempt - 1)),
+    rateLimited ? RPC_RATE_LIMIT_RETRY_MAX_DELAY_MS : RPC_RETRY_MAX_DELAY_MS,
+    (rateLimited ? RPC_RATE_LIMIT_RETRY_BASE_DELAY_MS : RPC_RETRY_BASE_DELAY_MS)
+      * (2 ** ((rateLimited ? rateLimitAttempt : attempt) - 1)),
   )
   const jitteredBackoff = Math.floor(backoff * (0.5 + Math.random() * 0.5))
   return Math.max(jitteredBackoff, retryAfter ?? 0)
@@ -479,6 +1021,20 @@ function retryDelayMilliseconds(error: unknown, attempt: number): number | undef
 
 function isRateLimitError(error: unknown): boolean {
   if (rpcErrorStatus(error) === 429) return true
+  const visited = new Set<object>()
+  let current = error
+  while (typeof current === 'object' && current !== null && !visited.has(current)) {
+    visited.add(current)
+    const record = current as Record<string, unknown>
+    if (
+      record.code === -32005
+      && typeof record.message === 'string'
+      && record.message.trim().toLowerCase() === 'rate limit exceeded'
+    ) {
+      return true
+    }
+    current = record.cause
+  }
   const message = errorText(error).toLowerCase()
   return ['rate limit', 'too many requests', 'http 429', '429'].some((phrase) =>
     message.includes(phrase),
@@ -504,6 +1060,7 @@ function isRangeLimitError(error: unknown): boolean {
 }
 
 function isTransientRpcError(error: unknown): boolean {
+  if (error instanceof TransactionReceiptNotFoundError) return true
   const status = rpcErrorStatus(error)
   if (status !== undefined && [429, 502, 503, 504].includes(status)) return true
 
@@ -541,9 +1098,11 @@ function isTransientRpcError(error: unknown): boolean {
 interface RpcDiagnosticContext {
   method: string
   contractAddress: Address
+  endpointKey?: string
   blockNumber?: bigint
   fromBlock?: bigint
   toBlock?: bigint
+  batchSize?: number
 }
 
 function logRpcDiagnostic(
@@ -561,6 +1120,7 @@ function logRpcDiagnostic(
     ...(context.blockNumber === undefined ? {} : { blockNumber: context.blockNumber.toString() }),
     ...(context.fromBlock === undefined ? {} : { fromBlock: context.fromBlock.toString() }),
     ...(context.toBlock === undefined ? {} : { toBlock: context.toBlock.toString() }),
+    ...(context.batchSize === undefined ? {} : { batchSize: context.batchSize }),
     attempt,
     durationMs,
     ...(failed ? { error: redactTelemetryText(errorText(error)).slice(0, 300) } : {}),
@@ -572,16 +1132,33 @@ function logRpcDiagnostic(
   }
 }
 
+function logAnalyticsTiming(
+  event: string,
+  startedAt: number,
+  details: Record<string, number | boolean> = {},
+): void {
+  if (!import.meta.env.DEV) return
+  console.debug('[ArcSplit analytics timing]', {
+    event,
+    durationMs: Math.round((performance.now() - startedAt) * 100) / 100,
+    ...details,
+  })
+}
+
 async function requestWithRetry<T>(
   operation: string,
   request: () => Promise<T>,
   diagnostics?: RpcDiagnosticContext,
 ): Promise<T> {
-  return withRpcRequestLimit(async () => {
+  return withRpcRequestLimit(async (contended) => {
     let lastError: unknown
+    const logThrottle = diagnostics?.method === 'eth_getLogs'
+      ? logRpcThrottles.get(diagnostics.endpointKey ?? 'default')
+        ?? { retryAt: 0, nextRequestAt: 0, consecutiveRateLimits: 0 }
+      : undefined
     for (let attempt = 1; attempt <= RPC_MAX_ATTEMPTS; attempt += 1) {
       let timeout: ReturnType<typeof setTimeout> | undefined
-      await waitForRpcRequestStart(diagnostics?.method)
+      await waitForRpcRequestStart(contended, logThrottle)
       const startedAt = Date.now()
       try {
         const result = await Promise.race([
@@ -594,22 +1171,57 @@ async function requestWithRetry<T>(
           }),
         ])
         if (diagnostics) logRpcDiagnostic(diagnostics, attempt, Date.now() - startedAt)
+        if (logThrottle) {
+          logThrottle.consecutiveRateLimits = Math.max(0, logThrottle.consecutiveRateLimits - 1)
+          if (logThrottle.retryAt <= Date.now()) logThrottle.retryAt = 0
+          logRpcThrottles.set(diagnostics?.endpointKey ?? 'default', logThrottle)
+        }
         return result
       } catch (error) {
         lastError = error
         if (diagnostics) logRpcDiagnostic(diagnostics, attempt, Date.now() - startedAt, error, true)
         const rateLimited = isRateLimitError(error)
-        const retryDelay = retryDelayMilliseconds(error, attempt)
+        if (rateLimited && logThrottle) logThrottle.consecutiveRateLimits += 1
+        const retryDelay = retryDelayMilliseconds(
+          error,
+          attempt,
+          logThrottle?.consecutiveRateLimits ?? attempt,
+        )
         if (rateLimited) {
           const retryAfter = retryAfterMilliseconds(error)
           const cooldown = retryDelay ?? retryAfter ?? RPC_RETRY_BASE_DELAY_MS
-          rpcCooldownUntil = Math.max(rpcCooldownUntil, Date.now() + cooldown)
+          if (logThrottle) {
+            logThrottle.retryAt = Math.max(logThrottle.retryAt, Date.now() + cooldown)
+            logRpcThrottles.set(diagnostics?.endpointKey ?? 'default', logThrottle)
+          } else {
+            rpcCooldownUntil = Math.max(rpcCooldownUntil, Date.now() + cooldown)
+          }
         }
         if (attempt === RPC_MAX_ATTEMPTS || isRangeLimitError(error) || !isTransientRpcError(error)) {
+          if (rateLimited) {
+            throw new RpcRateLimitError(
+              errorText(error),
+              Math.max(
+                rpcCooldownUntil,
+                logThrottle?.retryAt ?? 0,
+                Date.now() + RPC_RATE_LIMIT_SCAN_COOLDOWN_MS,
+              ),
+            )
+          }
           throw error
         }
         const delay = retryDelay ?? retryDelayMilliseconds(error, attempt)
         if (delay === undefined) {
+          if (rateLimited) {
+            throw new RpcRateLimitError(
+              errorText(error),
+              Math.max(
+                rpcCooldownUntil,
+                logThrottle?.retryAt ?? 0,
+                Date.now() + RPC_RATE_LIMIT_SCAN_COOLDOWN_MS,
+              ),
+            )
+          }
           throw error
         }
         await new Promise((resolve) => setTimeout(resolve, delay))
@@ -619,26 +1231,6 @@ async function requestWithRetry<T>(
     }
     throw lastError
   })
-}
-
-export function createBlockRanges(
-  fromBlock: bigint,
-  toBlock: bigint,
-  blockRange: bigint = LOG_BLOCK_RANGE,
-): Array<{ fromBlock: bigint; toBlock: bigint }> {
-  if (fromBlock < 0n || toBlock < fromBlock || blockRange < 1n) {
-    throw new Error('Invalid ArcSplit block range.')
-  }
-
-  const ranges: Array<{ fromBlock: bigint; toBlock: bigint }> = []
-  for (let start = fromBlock; start <= toBlock;) {
-    const end = start + blockRange - 1n < toBlock
-      ? start + blockRange - 1n
-      : toBlock
-    ranges.push({ fromBlock: start, toBlock: end })
-    start = end + 1n
-  }
-  return ranges
 }
 
 async function findDeploymentBlock(
@@ -678,6 +1270,7 @@ async function findDeploymentBlock(
       else low = middle + 1n
     }
   } catch (error) {
+    if (error instanceof RpcRateLimitError) throw error
     throw new Error(
       `The RPC could not read historical contract state to find the ArcSplit deployment block. ${errorText(error)}`,
     )
@@ -811,7 +1404,7 @@ export function verifyDistributionReceipt(
     throw new Error(`The block timestamp for ${eventLog.transactionHash} is outside the supported range.`)
   }
 
-  return {
+  return markLiveVerifiedDistributionRecord({
     id: `${network.chainId}:${eventLog.transactionHash.toLowerCase()}:${eventLog.logIndex}`,
     chainId: network.chainId,
     contractAddress: network.contractAddress,
@@ -826,7 +1419,7 @@ export function verifyDistributionReceipt(
     recipients,
     status: 'success',
     verificationStatus: 'receipt-verified',
-  }
+  })
 }
 
 export async function verifyHistoryDistributionReceipt(
@@ -973,9 +1566,20 @@ async function revalidateCachedRecords(
   client: PublicClient,
   records: OnchainDistributionRecord[],
   options: Pick<OnchainScanOptions, 'chainId' | 'contractAddress' | 'networkName' | 'payer'>,
+  receiptRetryStates: Map<string, ReceiptRetryState>,
   onProgress?: OnchainScanOptions['onProgress'],
-): Promise<{ records: OnchainDistributionRecord[]; modified: boolean }> {
-  if (records.length === 0) return { records, modified: false }
+): Promise<{
+  records: OnchainDistributionRecord[]
+  pendingRecords: OnchainDistributionRecord[]
+  unverifiedReceipts: NonNullable<OnchainScanResult['unverifiedReceipts']>
+  modified: boolean
+}> {
+  if (records.length === 0) {
+    return { records: [], pendingRecords: [], unverifiedReceipts: [], modified: false }
+  }
+
+  const receiptRequests: ReceiptRequestCache = new Map()
+  const blockRequests: BlockRequestCache = new Map()
 
   let modified = false
   onProgress?.({
@@ -985,15 +1589,40 @@ async function revalidateCachedRecords(
     receiptsChecked: 0,
     totalReceipts: records.length,
   })
-  const verifiedRecords = await mapInBatches(
+  const results = await mapInBatches(
     records,
     RECEIPT_CONCURRENCY,
     async (cachedRecord) => {
-      const receipt = receiptForVerification(await requestWithRetry(
-        'Revalidating a cached ArcSplit transaction receipt',
-        () => client.getTransactionReceipt({ hash: cachedRecord.txHash }),
-        { method: 'eth_getTransactionReceipt', contractAddress: options.contractAddress },
-      ))
+      const retryState = receiptRetryState(receiptRetryStates, cachedRecord.txHash)
+      if (!receiptRetryIsDue(receiptRetryStates, cachedRecord.txHash)) {
+        return {
+          kind: 'pending' as const,
+          record: cachedRecord,
+          message: retryState
+            ? receiptRetryMessage(retryState.retryAfter)
+            : 'Receipt lookup is cooling down after a temporary RPC failure.',
+        }
+      }
+
+      let rawReceipt: Awaited<ReturnType<PublicClient['getTransactionReceipt']>>
+      try {
+        rawReceipt = await cachedReceiptRequest(
+          receiptRequests,
+          client,
+          cachedRecord.txHash,
+          options.contractAddress,
+        )
+      } catch (error) {
+        if (!(error instanceof ReceiptLookupUnavailableError)) throw error
+        recordReceiptLookupFailure(receiptRetryStates, cachedRecord.txHash)
+        return {
+          kind: 'pending' as const,
+          record: cachedRecord,
+          message: error.message,
+        }
+      }
+      receiptRetryStates.delete(cachedRecord.txHash.toLowerCase())
+      const receipt = receiptForVerification(rawReceipt)
       if (
         receipt.transactionHash.toLowerCase() !== cachedRecord.txHash.toLowerCase()
         || receipt.blockNumber !== cachedRecord.blockNumber
@@ -1011,13 +1640,13 @@ async function revalidateCachedRecords(
         throw new CachedRecordVerificationError('A cached distribution event is missing from its transaction receipt.')
       }
 
-      const block = await requestWithRetry('Revalidating a cached ArcSplit block', () =>
-        client.getBlock({ blockNumber: receipt.blockNumber }),
-      {
-        method: 'eth_getBlockByNumber',
-        contractAddress: options.contractAddress,
-        blockNumber: receipt.blockNumber,
-      })
+      const block = await cachedBlockRequest(
+        blockRequests,
+        client,
+        receipt.blockNumber,
+        options.contractAddress,
+        'Revalidating a cached ArcSplit block',
+      )
       let verified: OnchainDistributionRecord
       try {
         verified = verifyDistributionReceipt(
@@ -1037,7 +1666,7 @@ async function revalidateCachedRecords(
         throw new CachedRecordVerificationError('A cached distribution identifier did not match its receipt event.')
       }
       if (!cachedRecordMatches(cachedRecord, verified)) modified = true
-      return verified
+      return { kind: 'verified' as const, record: verified }
     },
     () => {},
     (completed) => onProgress?.({
@@ -1047,9 +1676,165 @@ async function revalidateCachedRecords(
       receiptsChecked: completed,
       totalReceipts: records.length,
     }),
+    async (batch) => {
+      const dueHashes = batch
+        .filter((record) => receiptRetryIsDue(receiptRetryStates, record.txHash))
+        .map((record) => record.txHash)
+      await cachedReceiptBatchRequest(
+        receiptRequests,
+        client,
+        dueHashes,
+        options.contractAddress,
+        options.chainId,
+      )
+    },
   )
 
-  return { records: verifiedRecords, modified }
+  const verifiedRecords: OnchainDistributionRecord[] = []
+  const pendingRecords: OnchainDistributionRecord[] = []
+  const unverifiedReceipts: NonNullable<OnchainScanResult['unverifiedReceipts']> = []
+  for (const result of results) {
+    if (result.kind === 'verified') {
+      verifiedRecords.push(result.record)
+    } else {
+      pendingRecords.push(result.record)
+      unverifiedReceipts.push({
+        txHash: result.record.txHash,
+        blockNumber: result.record.blockNumber,
+        message: result.message,
+      })
+    }
+  }
+  return { records: verifiedRecords, pendingRecords, unverifiedReceipts, modified }
+}
+
+async function revalidatePendingReceipts(
+  client: PublicClient,
+  events: PendingReceiptEvent[],
+  options: Pick<OnchainScanOptions, 'chainId' | 'contractAddress' | 'networkName' | 'payer'>,
+  receiptRetryStates: Map<string, ReceiptRetryState>,
+  onProgress?: OnchainScanOptions['onProgress'],
+): Promise<{
+  records: OnchainDistributionRecord[]
+  pendingReceipts: PendingReceiptEvent[]
+  unverifiedReceipts: NonNullable<OnchainScanResult['unverifiedReceipts']>
+}> {
+  if (events.length === 0) return { records: [], pendingReceipts: [], unverifiedReceipts: [] }
+
+  const receiptRequests: ReceiptRequestCache = new Map()
+  const blockRequests: BlockRequestCache = new Map()
+
+  onProgress?.({
+    phase: 'revalidating',
+    blocksScanned: 0n,
+    totalBlocks: 0n,
+    receiptsChecked: 0,
+    totalReceipts: events.length,
+  })
+  const results = await mapInBatches(
+    events,
+    RECEIPT_CONCURRENCY,
+    async (event) => {
+      const retryState = receiptRetryState(receiptRetryStates, event.transactionHash)
+      if (!receiptRetryIsDue(receiptRetryStates, event.transactionHash)) {
+        return {
+          kind: 'pending' as const,
+          event,
+          message: retryState
+            ? receiptRetryMessage(retryState.retryAfter)
+            : 'Receipt lookup is cooling down after a temporary RPC failure.',
+        }
+      }
+
+      try {
+        const rawReceipt = await cachedReceiptRequest(
+          receiptRequests,
+          client,
+          event.transactionHash,
+          options.contractAddress,
+        )
+        receiptRetryStates.delete(event.transactionHash.toLowerCase())
+        const receipt = receiptForVerification(rawReceipt)
+        if (
+          receipt.transactionHash.toLowerCase() !== event.transactionHash.toLowerCase()
+          || receipt.blockNumber !== event.blockNumber
+          || receipt.blockHash.toLowerCase() !== event.blockHash.toLowerCase()
+        ) {
+          throw new Error('The receipt no longer matches the indexed event reference.')
+        }
+        const matchingLog = receipt.logs.find((log) =>
+          log.logIndex === event.logIndex
+          && normalizedAddress(log.address) === normalizedAddress(event.address)
+          && log.data.toLowerCase() === event.data.toLowerCase()
+          && log.topics.length === event.topics.length
+          && log.topics.every((topic, index) => topic.toLowerCase() === event.topics[index]?.toLowerCase()),
+        )
+        if (!matchingLog) throw new Error('The indexed event was not present in its transaction receipt.')
+
+        const block = await cachedBlockRequest(
+          blockRequests,
+          client,
+          event.blockNumber,
+          options.contractAddress,
+          'Reading an Arc transaction block',
+        )
+        const record = verifyDistributionReceipt(
+          event,
+          receipt,
+          block,
+          options.payer,
+          options,
+        )
+        return { kind: 'verified' as const, record }
+      } catch (error) {
+        if (error instanceof ReceiptLookupUnavailableError) {
+          recordReceiptLookupFailure(receiptRetryStates, event.transactionHash)
+        }
+        return {
+          kind: 'pending' as const,
+          event,
+          message: redactTelemetryText(errorText(error)),
+        }
+      }
+    },
+    () => {},
+    (completed) => onProgress?.({
+      phase: 'revalidating',
+      blocksScanned: 0n,
+      totalBlocks: 0n,
+      receiptsChecked: completed,
+      totalReceipts: events.length,
+    }),
+    async (batch) => {
+      const dueHashes = batch
+        .filter((event) => receiptRetryIsDue(receiptRetryStates, event.transactionHash))
+        .map((event) => event.transactionHash)
+      await cachedReceiptBatchRequest(
+        receiptRequests,
+        client,
+        dueHashes,
+        options.contractAddress,
+        options.chainId,
+      )
+    },
+  )
+
+  const records: OnchainDistributionRecord[] = []
+  const pendingReceipts: PendingReceiptEvent[] = []
+  const unverifiedReceipts: NonNullable<OnchainScanResult['unverifiedReceipts']> = []
+  for (const result of results) {
+    if (result.kind === 'verified') {
+      records.push(result.record)
+    } else {
+      pendingReceipts.push(result.event)
+      unverifiedReceipts.push({
+        txHash: result.event.transactionHash,
+        blockNumber: result.event.blockNumber,
+        message: result.message,
+      })
+    }
+  }
+  return { records, pendingReceipts, unverifiedReceipts }
 }
 
 async function mapInBatches<T, R>(
@@ -1058,11 +1843,13 @@ async function mapInBatches<T, R>(
   mapper: (item: T) => Promise<R>,
   onBatchComplete: (completed: number) => void,
   onItemComplete?: (completed: number) => void,
+  beforeBatch?: (batch: readonly T[]) => Promise<void>,
 ): Promise<R[]> {
   const results: R[] = []
   let completedItems = 0
   for (let start = 0; start < items.length; start += batchSize) {
     const batch = items.slice(start, start + batchSize)
+    await beforeBatch?.(batch)
     results.push(...await Promise.all(batch.map(async (item) => {
       const result = await mapper(item)
       completedItems += 1
@@ -1083,10 +1870,15 @@ async function performOnchainScan(
     throw new Error('A valid ArcSplit contract and payer address are required for analytics.')
   }
 
+  const logsClient = analyticsLogClient(client)
+  const endpointKey = rpcEndpointKey(client, chainId)
   const key = cacheKey(options)
   const memoryCache = forceRescan ? undefined : scanCaches.get(key)
   const cacheRead = readOnchainScanCache(options)
   const persistedSnapshot = cacheRead.snapshot
+  const receiptRetryStates = forceRescan
+    ? new Map<string, ReceiptRetryState>()
+    : new Map(memoryCache?.receiptRetryStates ?? cacheRead.receiptRetryStates ?? [])
   let previous: WalletScanCache | undefined = memoryCache
     ?? (!forceRescan && persistedSnapshot
       ? {
@@ -1096,12 +1888,19 @@ async function performOnchainScan(
           : { deploymentTimestamp: persistedSnapshot.coverage.deploymentTimestamp }),
         scannedThroughBlock: persistedSnapshot.coverage.scannedThroughBlock,
         scannedThroughHash: persistedSnapshot.coverage.scannedThroughHash!,
+        adaptiveBlockRange: persistedSnapshot.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE,
         records: persistedSnapshot.records,
+        pendingRecords: [],
+        pendingReceipts: persistedSnapshot.pendingReceipts ?? [],
+        receiptRetryStates,
       }
       : undefined)
   let deploymentBlockHint = memoryCache?.deploymentBlock
     ?? (!forceRescan ? persistedSnapshot?.coverage.deploymentBlock : undefined)
   let cacheWarning = cacheRead.warning
+  let pendingRecords = memoryCache?.pendingRecords ?? []
+  let pendingReceipts = previous?.pendingReceipts ?? []
+  const unverifiedReceipts: NonNullable<OnchainScanResult['unverifiedReceipts']> = []
 
   onProgress?.({
     phase: deploymentBlockHint === undefined ? 'discovering' : 'scanning',
@@ -1122,6 +1921,8 @@ async function performOnchainScan(
       || !await validateDeploymentBlockHint(client, contractAddress, deploymentBlockHint)) {
       deploymentBlockHint = undefined
       previous = undefined
+      pendingRecords = []
+      pendingReceipts = []
       cacheWarning = [
         cacheWarning,
         'The saved deployment block did not match the Arc chain; a full rescan was performed.',
@@ -1131,6 +1932,13 @@ async function performOnchainScan(
   const deploymentBlock = deploymentBlockHint
     ?? await findDeploymentBlock(client, chainId, contractAddress, latestBlock)
   if (previous) {
+    onProgress?.({
+      phase: 'confirming',
+      blocksScanned: 0n,
+      totalBlocks: 0n,
+      receiptsChecked: 0,
+      totalReceipts: 0,
+    })
     let checkpointHash: Hash | undefined
     if (previous.scannedThroughBlock <= latestBlock) {
       try {
@@ -1141,6 +1949,7 @@ async function performOnchainScan(
             client.getBlock({ blockNumber: checkpointBlock }),
           { method: 'eth_getBlockByNumber', contractAddress, blockNumber: checkpointBlock })).hash
       } catch (error) {
+        if (error instanceof RpcRateLimitError) throw error
         throw new Error(
           `Could not validate cached analytics checkpoint block ${previous.scannedThroughBlock}. ${errorText(error)}`,
         )
@@ -1148,6 +1957,8 @@ async function performOnchainScan(
     }
     if (checkpointHash?.toLowerCase() !== previous.scannedThroughHash.toLowerCase()) {
       previous = undefined
+      pendingRecords = []
+      pendingReceipts = []
       cacheWarning = [
         cacheWarning,
         'The saved checkpoint did not match the canonical Arc chain; a full rescan was performed.',
@@ -1158,31 +1969,76 @@ async function performOnchainScan(
   if (previous) {
     if (previous.deploymentBlock !== deploymentBlock) {
       previous = undefined
+      pendingRecords = []
+      pendingReceipts = []
       cacheWarning = [
         cacheWarning,
         'The saved deployment block did not match the Arc chain; a full rescan was performed.',
       ].filter(Boolean).join(' ')
     } else {
       try {
-        const revalidated = await revalidateCachedRecords(client, previous.records, options, onProgress)
-        if (revalidated.modified) {
+        const recordsToRevalidate = memoryCache ? pendingRecords : previous.records
+        const dueReceiptCount = new Set(recordsToRevalidate
+          .filter((record) => receiptRetryIsDue(receiptRetryStates, record.txHash))
+          .map((record) => record.txHash.toLowerCase())).size
+        const verificationStartedAt = performance.now()
+        const revalidated = await revalidateCachedRecords(
+          client,
+          recordsToRevalidate,
+          options,
+          receiptRetryStates,
+          onProgress,
+        )
+        logAnalyticsTiming('cached_receipt_verification', verificationStartedAt, {
+          receiptCount: dueReceiptCount,
+          expectedBatchCount: Math.ceil(dueReceiptCount / RECEIPT_CONCURRENCY),
+        })
+        if (revalidated.modified && !memoryCache) {
           previous = undefined
+          pendingRecords = []
+          pendingReceipts = []
           cacheWarning = [
             cacheWarning,
             'A saved distribution record did not match its original event and receipt; a full rescan was performed.',
           ].filter(Boolean).join(' ')
         } else {
-          previous = { ...previous, records: revalidated.records }
+          previous = {
+            ...previous,
+            records: memoryCache
+              ? [...previous.records, ...revalidated.records]
+              : revalidated.records,
+            pendingRecords: revalidated.pendingRecords,
+          }
+          pendingRecords = revalidated.pendingRecords
+          unverifiedReceipts.push(...revalidated.unverifiedReceipts)
         }
       } catch (error) {
         if (!(error instanceof CachedRecordVerificationError)) throw error
         previous = undefined
+        pendingRecords = []
+        pendingReceipts = []
         cacheWarning = [
           cacheWarning,
           `${error.message} A full rescan was performed.`,
         ].filter(Boolean).join(' ')
       }
     }
+  }
+  if (previous && pendingReceipts.length > 0) {
+    const retried = await revalidatePendingReceipts(
+      client,
+      pendingReceipts,
+      options,
+      receiptRetryStates,
+      onProgress,
+    )
+    previous = {
+      ...previous,
+      records: [...previous.records, ...retried.records],
+      pendingReceipts: retried.pendingReceipts,
+    }
+    pendingReceipts = retried.pendingReceipts
+    unverifiedReceipts.push(...retried.unverifiedReceipts)
   }
 
   const deploymentBlockData = deploymentBlock === latestBlock
@@ -1198,6 +2054,11 @@ async function performOnchainScan(
   const scanFromBlock = previous ? previous.scannedThroughBlock + 1n : deploymentBlock
   const totalBlocks = latestBlock >= scanFromBlock ? latestBlock - scanFromBlock + 1n : 0n
   let blocksScanned = 0n
+  let receiptsChecked = 0
+  let adaptiveBlockRange = previous?.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE
+  const recordsById = new Map<string, OnchainDistributionRecord>(
+    (previous?.records ?? []).map((record) => [record.id, record]),
+  )
   onProgress?.({
     phase: 'scanning',
     fromBlock: scanFromBlock,
@@ -1208,19 +2069,220 @@ async function performOnchainScan(
     totalReceipts: 0,
   })
 
-  const pendingLogs: EventLog[] = []
-  const queryRange = async (fromBlock: bigint, toBlock: bigint): Promise<void> => {
+  const queryRange = async (
+    fromBlock: bigint,
+    toBlock: bigint,
+    onRangeComplete: (range: { fromBlock: bigint; toBlock: bigint; logs: EventLog[] }) => Promise<void>,
+  ): Promise<void> => {
+    let logs: EventLog[]
     try {
-      const logs: EventLog[] = await requestWithRetry('Reading ArcSplit distribution logs', () =>
-        client.getLogs({
+      logs = await requestWithRetry('Reading ArcSplit distribution logs', () =>
+        logsClient.getLogs({
           address: contractAddress,
           event: distributedEvent,
           args: { payer },
           fromBlock,
           toBlock,
-        }), { method: 'eth_getLogs', contractAddress, fromBlock, toBlock })
-      pendingLogs.push(...logs.filter((log) => !log.removed))
-      blocksScanned += toBlock - fromBlock + 1n
+        }), { method: 'eth_getLogs', contractAddress, endpointKey, fromBlock, toBlock })
+    } catch (error) {
+      if (error instanceof RpcRateLimitError) {
+        throw new RpcRateLimitError(
+          `Could not scan ArcSplit event logs for blocks ${fromBlock}–${toBlock}. ${error.message}`,
+          error.retryAt,
+        )
+      }
+      if (isRangeLimitError(error) && fromBlock < toBlock) {
+        const failedRange = toBlock - fromBlock + 1n
+        adaptiveBlockRange = failedRange / 2n > 0n ? failedRange / 2n : 1n
+        adaptiveBlockRange = adaptiveBlockRange > MAX_LOG_BLOCK_RANGE
+          ? MAX_LOG_BLOCK_RANGE
+          : adaptiveBlockRange
+        const middle = (fromBlock + toBlock) / 2n
+        await queryRange(fromBlock, middle, onRangeComplete)
+        await queryRange(middle + 1n, toBlock, onRangeComplete)
+        return
+      }
+      throw new Error(
+        `Could not scan ArcSplit event logs for blocks ${fromBlock}–${toBlock}. ${errorText(error)}`,
+      )
+    }
+    await onRangeComplete({ fromBlock, toBlock, logs: logs.filter((log) => !log.removed) })
+  }
+
+  const verifyLogs = async (
+    logsForRange: EventLog[],
+  ): Promise<{
+    records: OnchainDistributionRecord[]
+    pendingReceipts: PendingReceiptEvent[]
+    unverifiedReceipts: NonNullable<OnchainScanResult['unverifiedReceipts']>
+  }> => {
+    const uniqueLogs = new Map<string, EventLog>()
+    for (const log of logsForRange) {
+      if (!log.transactionHash || log.blockNumber === null) {
+        throw new Error('An ArcSplit Distributed event is missing its transaction or block reference.')
+      }
+      if (log.logIndex === null || log.blockHash === null) {
+        throw new Error('An ArcSplit Distributed event is missing its log reference.')
+      }
+      const eventId = `${chainId}:${normalizedAddress(contractAddress)}:${log.transactionHash.toLowerCase()}:${log.logIndex}`
+      uniqueLogs.set(eventId, log)
+    }
+
+    const logs = [...uniqueLogs.values()].sort((first, second) =>
+      first.blockNumber! < second.blockNumber!
+        ? -1
+        : first.blockNumber! > second.blockNumber!
+          ? 1
+          : first.logIndex! - second.logIndex!,
+    )
+    const blocks: BlockRequestCache = new Map()
+    blocks.set(latestBlock, Promise.resolve({ timestamp: latest.timestamp, hash: latest.hash }))
+    const receipts: ReceiptRequestCache = new Map()
+    onProgress?.({
+      phase: 'verifying',
+      fromBlock: scanFromBlock,
+      toBlock: latestBlock,
+      blocksScanned,
+      totalBlocks,
+      receiptsChecked,
+      totalReceipts: receiptsChecked + logs.length,
+    })
+
+    let completedReceipts = 0
+    const results = await mapInBatches(
+      logs,
+      RECEIPT_CONCURRENCY,
+      async (log) => {
+        const hash = log.transactionHash
+        const blockNumber = log.blockNumber
+        if (!hash || blockNumber === null) {
+          throw new Error('An ArcSplit event is missing its transaction or block reference.')
+        }
+        let rawReceipt: Awaited<ReturnType<PublicClient['getTransactionReceipt']>>
+        try {
+          rawReceipt = await cachedReceiptRequest(receipts, client, hash, contractAddress)
+        } catch (error) {
+          if (!(error instanceof ReceiptLookupUnavailableError)) throw error
+          recordReceiptLookupFailure(receiptRetryStates, hash)
+          return {
+            kind: 'pending' as const,
+            event: toPendingReceiptEvent(log),
+            message: redactTelemetryText(error.message),
+          }
+        }
+        receiptRetryStates.delete(hash.toLowerCase())
+        const receipt = receiptForVerification(rawReceipt)
+        const block = await cachedBlockRequest(
+          blocks,
+          client,
+          blockNumber,
+          contractAddress,
+          'Reading an Arc transaction block',
+        )
+        return {
+          kind: 'verified' as const,
+          record: verifyDistributionReceipt(
+          log,
+          receipt,
+          block,
+          payer,
+          { chainId, networkName, contractAddress },
+          ),
+        }
+      },
+      () => {},
+      (completed) => {
+        completedReceipts = completed
+        onProgress?.({
+          phase: 'verifying',
+          fromBlock: scanFromBlock,
+          toBlock: latestBlock,
+          blocksScanned,
+          totalBlocks,
+          receiptsChecked: receiptsChecked + completedReceipts,
+          totalReceipts: receiptsChecked + logs.length,
+        })
+      },
+      async (batch) => {
+        await cachedReceiptBatchRequest(
+          receipts,
+          client,
+          batch.map((log) => log.transactionHash).filter((hash): hash is Hash => hash !== null),
+          contractAddress,
+          chainId,
+        )
+      },
+    )
+    receiptsChecked += completedReceipts
+    const records: OnchainDistributionRecord[] = []
+    const pending: PendingReceiptEvent[] = []
+    const issues: NonNullable<OnchainScanResult['unverifiedReceipts']> = []
+    for (const result of results) {
+      if (result.kind === 'verified') {
+        records.push(result.record)
+      } else {
+        pending.push(result.event)
+        issues.push({
+          txHash: result.event.transactionHash,
+          blockNumber: result.event.blockNumber,
+          message: result.message,
+        })
+      }
+    }
+    return { records, pendingReceipts: pending, unverifiedReceipts: issues }
+  }
+
+  const persistCheckpoint = (
+    checkpointBlock: bigint,
+    checkpointHash: Hash,
+  ): void => {
+    const records = [...recordsById.values()].sort((first, second) =>
+      first.blockNumber < second.blockNumber
+        ? -1
+        : first.blockNumber > second.blockNumber
+          ? 1
+          : first.logIndex - second.logIndex,
+    )
+    const persistedRecords = [...records, ...pendingRecords].sort((first, second) =>
+      first.blockNumber < second.blockNumber
+        ? -1
+        : first.blockNumber > second.blockNumber
+          ? 1
+          : first.logIndex - second.logIndex,
+    )
+    const snapshot: OnchainScanResult = {
+      records: persistedRecords,
+      ...(pendingReceipts.length === 0 ? {} : { pendingReceipts }),
+      adaptiveBlockRange,
+      coverage: {
+        deploymentBlock,
+        deploymentTimestamp,
+        scannedThroughBlock: checkpointBlock,
+        scannedThroughHash: checkpointHash,
+      },
+    }
+    const persistWarning = persistOnchainScanCache(options, snapshot, receiptRetryStates)
+    cacheWarning = [cacheWarning, persistWarning].filter(Boolean).join(' ') || undefined
+    scanCaches.set(key, {
+      deploymentBlock,
+      deploymentTimestamp,
+      scannedThroughBlock: checkpointBlock,
+      scannedThroughHash: checkpointHash,
+      adaptiveBlockRange,
+      records,
+      pendingRecords,
+      pendingReceipts,
+      receiptRetryStates: new Map(receiptRetryStates),
+    })
+  }
+
+  const blockSyncStartedAt = performance.now()
+  if (scanFromBlock <= latestBlock) {
+    let fromBlock = scanFromBlock
+    while (fromBlock <= latestBlock) {
+      const toBlock = fromBlock + adaptiveBlockRange - 1n < latestBlock
+        ? fromBlock + adaptiveBlockRange - 1n
+        : latestBlock
       onProgress?.({
         phase: 'scanning',
         fromBlock: scanFromBlock,
@@ -1230,126 +2292,64 @@ async function performOnchainScan(
         receiptsChecked: 0,
         totalReceipts: 0,
       })
-    } catch (error) {
-      if (fromBlock < toBlock && isRangeLimitError(error)) {
-        const middle = (fromBlock + toBlock) / 2n
-        await queryRange(fromBlock, middle)
-        await queryRange(middle + 1n, toBlock)
-        return
-      }
-      throw new Error(
-        `Could not scan ArcSplit event logs for blocks ${fromBlock}–${toBlock}. ${errorText(error)}`,
-      )
+      await queryRange(fromBlock, toBlock, async (completedRange) => {
+        blocksScanned += completedRange.toBlock - completedRange.fromBlock + 1n
+        onProgress?.({
+          phase: 'scanning',
+          fromBlock: scanFromBlock,
+          toBlock: latestBlock,
+          blocksScanned,
+          totalBlocks,
+          receiptsChecked: 0,
+          totalReceipts: 0,
+        })
+        const verified = await verifyLogs(completedRange.logs)
+        for (const record of verified.records) recordsById.set(record.id, record)
+        const pendingByKey = new Map(
+          pendingReceipts.map((event) => [pendingReceiptKey(event), event]),
+        )
+        for (const event of verified.pendingReceipts) pendingByKey.set(pendingReceiptKey(event), event)
+        pendingReceipts = [...pendingByKey.values()]
+        unverifiedReceipts.push(...verified.unverifiedReceipts)
+        if (completedRange.toBlock !== latestBlock) {
+          onProgress?.({
+            phase: 'confirming',
+            fromBlock: scanFromBlock,
+            toBlock: latestBlock,
+            blocksScanned,
+            totalBlocks,
+            receiptsChecked,
+            totalReceipts: receiptsChecked,
+          })
+        }
+        const checkpoint = completedRange.toBlock === latestBlock
+          ? latest
+          : await requestWithRetry('Confirming the ArcSplit scan checkpoint', () =>
+            client.getBlock({ blockNumber: completedRange.toBlock }),
+          {
+            method: 'eth_getBlockByNumber',
+            contractAddress,
+            blockNumber: completedRange.toBlock,
+          })
+        persistCheckpoint(completedRange.toBlock, checkpoint.hash)
+      })
+      fromBlock = toBlock + 1n
     }
   }
 
-  if (scanFromBlock <= latestBlock) {
-    for (const range of createBlockRanges(scanFromBlock, latestBlock)) {
-      await queryRange(range.fromBlock, range.toBlock)
-    }
-  }
-
-  const uniqueLogs = new Map<string, EventLog>()
-  for (const log of pendingLogs) {
-    if (!log.transactionHash || log.blockNumber === null) {
-      throw new Error('An ArcSplit Distributed event is missing its transaction or block reference.')
-    }
-    if (log.logIndex === null || log.blockHash === null) {
-      throw new Error('An ArcSplit Distributed event is missing its log reference.')
-    }
-    uniqueLogs.set(`${log.transactionHash.toLowerCase()}:${log.logIndex}`, log)
-  }
-
-  const logs = [...uniqueLogs.values()].sort((first, second) =>
-    first.blockNumber! < second.blockNumber!
-      ? -1
-      : first.blockNumber! > second.blockNumber!
-        ? 1
-        : first.logIndex! - second.logIndex!,
-  )
-  const stableRecords = previous?.records ?? []
-  const currentLogs = logs
-  const blocks = new Map<bigint, Promise<{ timestamp: bigint; hash: Hash }>>()
-  blocks.set(latestBlock, Promise.resolve({ timestamp: latest.timestamp, hash: latest.hash }))
-  const receipts = new Map<string, ReturnType<PublicClient['getTransactionReceipt']>>()
-  let receiptsChecked = 0
+  logAnalyticsTiming('new_block_sync', blockSyncStartedAt, {
+    blocksScanned: Number(blocksScanned),
+    receiptCount: receiptsChecked,
+  })
   onProgress?.({
-    phase: 'verifying',
+    phase: 'confirming',
     fromBlock: scanFromBlock,
     toBlock: latestBlock,
-    blocksScanned: totalBlocks,
+    blocksScanned,
     totalBlocks,
     receiptsChecked,
-    totalReceipts: currentLogs.length,
+    totalReceipts: receiptsChecked,
   })
-
-  const verifiedRecords = await mapInBatches(
-    currentLogs,
-    RECEIPT_CONCURRENCY,
-    async (log) => {
-      const hash = log.transactionHash
-      const blockNumber = log.blockNumber
-      if (!hash || blockNumber === null) {
-        throw new Error('An ArcSplit event is missing its transaction or block reference.')
-      }
-      const normalizedHash = hash.toLowerCase()
-      let receiptRequest = receipts.get(normalizedHash)
-      if (!receiptRequest) {
-        receiptRequest = requestWithRetry('Verifying an ArcSplit transaction receipt', () =>
-          client.getTransactionReceipt({ hash }),
-        { method: 'eth_getTransactionReceipt', contractAddress })
-        receipts.set(normalizedHash, receiptRequest)
-      }
-      const [receipt, block] = await Promise.all([
-        receiptRequest,
-        blocks.get(blockNumber) ?? (() => {
-          const request = requestWithRetry('Reading an Arc transaction block', () =>
-            client.getBlock({ blockNumber }),
-          { method: 'eth_getBlockByNumber', contractAddress, blockNumber })
-            .then(({ timestamp, hash }) => ({ timestamp, hash }))
-          blocks.set(blockNumber, request)
-          return request
-        })(),
-      ])
-      return verifyDistributionReceipt(
-        log,
-        receipt,
-        block,
-        payer,
-        { chainId, networkName, contractAddress },
-      )
-    },
-    (completed) => {
-      receiptsChecked = completed
-      onProgress?.({
-        phase: 'verifying',
-        fromBlock: scanFromBlock,
-        toBlock: latestBlock,
-        blocksScanned: totalBlocks,
-        totalBlocks,
-        receiptsChecked,
-        totalReceipts: currentLogs.length,
-      })
-    },
-  )
-
-  const records = [...stableRecords, ...verifiedRecords].sort((first, second) =>
-    first.blockNumber < second.blockNumber
-      ? -1
-      : first.blockNumber > second.blockNumber
-        ? 1
-        : first.logIndex - second.logIndex,
-  )
-
-  if (previous && previous.scannedThroughBlock < latestBlock) {
-    const checkpointBlock = previous.scannedThroughBlock
-    const confirmedCheckpoint = await requestWithRetry('Rechecking the cached Arc block', () =>
-      client.getBlock({ blockNumber: checkpointBlock }),
-    { method: 'eth_getBlockByNumber', contractAddress, blockNumber: checkpointBlock })
-    if (confirmedCheckpoint.hash.toLowerCase() !== previous.scannedThroughHash.toLowerCase()) {
-      throw new Error('The saved Arc chain checkpoint changed during analytics; retry the scan.')
-    }
-  }
   const confirmedLatest = await requestWithRetry('Rechecking the latest Arc block', () =>
     client.getBlock({ blockNumber: latestBlock }),
   { method: 'eth_getBlockByNumber', contractAddress, blockNumber: latestBlock })
@@ -1357,8 +2357,18 @@ async function performOnchainScan(
     throw new Error('The Arc chain head changed during analytics; retry the scan.')
   }
 
+  persistCheckpoint(latestBlock, latest.hash)
   const snapshot: OnchainScanResult = {
-    records,
+    records: [...recordsById.values()].sort((first, second) =>
+      first.blockNumber < second.blockNumber
+        ? -1
+        : first.blockNumber > second.blockNumber
+          ? 1
+          : first.logIndex - second.logIndex,
+    ),
+    ...(unverifiedReceipts.length === 0 ? {} : { unverifiedReceipts }),
+    ...(pendingReceipts.length === 0 ? {} : { pendingReceipts }),
+    adaptiveBlockRange,
     coverage: {
       deploymentBlock,
       deploymentTimestamp,
@@ -1366,15 +2376,6 @@ async function performOnchainScan(
       scannedThroughHash: latest.hash,
     },
   }
-  const persistWarning = persistOnchainScanCache(options, snapshot)
-  cacheWarning = [cacheWarning, persistWarning].filter(Boolean).join(' ') || undefined
-  scanCaches.set(key, {
-    deploymentBlock,
-    deploymentTimestamp,
-    scannedThroughBlock: latestBlock,
-    scannedThroughHash: latest.hash,
-    records,
-  })
   return cacheWarning ? { ...snapshot, cacheWarning } : snapshot
 }
 
@@ -1394,14 +2395,46 @@ export function scanOnchainDistributions(
     return existing.promise
   }
 
+  const rateLimitCooldown = rateLimitedScanCooldowns.get(key)
+  if (rateLimitCooldown) {
+    if (rateLimitCooldown.retryAt > Date.now()) {
+      return Promise.reject(
+        new RpcRateLimitError(rateLimitCooldown.message, rateLimitCooldown.retryAt),
+      )
+    }
+    rateLimitedScanCooldowns.delete(key)
+  }
+
   const listeners = new Set<(progress: OnchainScanProgress) => void>()
   if (options.onProgress) listeners.add(options.onProgress)
+  const scanStartedAt = performance.now()
   let promise: Promise<OnchainScanResult>
-  promise = performOnchainScan(client, {
-    ...options,
-    onProgress: (progress) => {
-      for (const listener of listeners) listener(progress)
-    },
+  promise = withAnalyticsScanLimit(
+    rpcEndpointKey(client, options.chainId),
+    () => performOnchainScan(client, {
+      ...options,
+      onProgress: (progress) => {
+        for (const listener of listeners) listener(progress)
+      },
+    }),
+  ).then((result) => {
+    logAnalyticsTiming('contract_sync_complete', scanStartedAt, {
+      verifiedReceiptCount: result.records.length,
+      unverifiedReceiptCount: result.unverifiedReceipts?.length ?? 0,
+    })
+    rateLimitedScanCooldowns.delete(key)
+    return result
+  }).catch((error: unknown) => {
+    logAnalyticsTiming('contract_sync_failed', scanStartedAt, { failed: true })
+    if (error instanceof RpcRateLimitError) {
+      const retryAt = Math.max(
+        error.retryAt,
+        Date.now() + RPC_RATE_LIMIT_SCAN_COOLDOWN_MS,
+      )
+      rateLimitedScanCooldowns.set(key, { retryAt, message: error.message })
+      throw new RpcRateLimitError(error.message, retryAt)
+    }
+    throw error
   }).finally(() => {
     if (scanJobs.get(key)?.promise === promise) scanJobs.delete(key)
   })
