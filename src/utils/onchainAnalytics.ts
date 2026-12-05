@@ -209,8 +209,13 @@ function normalizedAddress(address: string): string {
   return address.toLowerCase()
 }
 
+function rpcEndpointUrl(client: PublicClient): string | undefined {
+  return client.transport?.url ?? client.transport?.value?.url
+    ?? client.chain?.rpcUrls.default.http[0]
+}
+
 function rpcEndpointKey(client: PublicClient, chainId: number): string {
-  const url = client.transport?.value?.url ?? client.chain?.rpcUrls.default.http[0]
+  const url = rpcEndpointUrl(client)
   if (url) return url
 
   let endpoint = fallbackRpcEndpointKeys.get(client)
@@ -226,8 +231,8 @@ function analyticsLogClient(client: PublicClient): PublicClient {
   const cached = analyticsLogClients.get(client)
   if (cached) return cached
 
-  const url = client.transport?.value?.url ?? client.chain?.rpcUrls.default.http[0]
-  if (!url || !client.chain || client.transport?.config.type !== 'http') return client
+  const url = rpcEndpointUrl(client)
+  if (!url || !client.chain || client.transport?.type !== 'http') return client
 
   const logClient = createPublicClient({
     chain: client.chain,

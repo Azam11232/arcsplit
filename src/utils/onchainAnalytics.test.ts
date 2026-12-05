@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  defineChain,
   encodeAbiParameters,
   HttpRequestError,
   parseAbiItem,
@@ -142,6 +143,54 @@ function persistAnalyticsCache(
 }
 
 describe('on-chain ArcSplit analytics', () => {
+  it('creates a dedicated HTTP log client for transports with top-level type and URL', async () => {
+    const rpcUrl = 'https://analytics-rpc.example.test'
+    const address = '0x8888888888888888888888888888888888888888' as Address
+    const chain = defineChain({
+      id: 5042,
+      name: 'Arc Mainnet',
+      nativeCurrency: { name: 'USDC', symbol: 'USDC', decimals: 18 },
+      rpcUrls: { default: { http: ['https://fallback-rpc.example.test'] } },
+    })
+    const originalGetLogs = vi.fn(async () => [])
+    const fetchRpc = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = JSON.parse(String(init?.body)) as { id: string | number }
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0',
+        id: request.id,
+        result: [],
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    })
+    vi.stubGlobal('fetch', fetchRpc)
+    const client = {
+      chain,
+      transport: { type: 'http', url: rpcUrl },
+      getBlockNumber: vi.fn(async () => 10n),
+      getBlock: vi.fn(async () => ({ timestamp, hash: blockHash })),
+      getBytecode: vi.fn(async () => '0x6000' as Hex),
+      getLogs: originalGetLogs,
+    } as unknown as PublicClient
+
+    try {
+      const result = await scanOnchainDistributions(client, {
+        chainId: 5042,
+        networkName: 'Arc Mainnet',
+        contractAddress: address,
+        payer,
+      })
+
+      expect(result.records).toHaveLength(0)
+      expect(fetchRpc).toHaveBeenCalledTimes(1)
+      expect(new URL(String(fetchRpc.mock.calls[0]?.[0])).origin).toBe(rpcUrl)
+      expect(originalGetLogs).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('accepts a successful receipt only when event payouts reconcile exactly', () => {
     const event = fixtureEvent()
     const record = verifyDistributionReceipt(
