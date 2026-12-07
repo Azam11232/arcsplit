@@ -22,9 +22,10 @@ Analytics scan the configured ArcSplit contract's `Distributed` and `RecipientPa
 deployment block through the current chain head. Each event is matched by log index to a successful
 transaction receipt, and the receipt's block hash is checked against the canonical block. Its payout count
 and sum must reconcile with the distribution event; multiple distributions in one transaction remain
-separate records. Chart dates use verified block timestamps. Log scans use 10,000-block pages and split
-further when an RPC rejects a range; historical analytics require RPC support for historical contract-code
-and event-log queries. An incomplete scan is reported as an error, never as complete analytics.
+separate records. Chart dates use verified block timestamps. On Arc Mainnet, event discovery uses PublicNode's Arc RPC
+endpoint with 10,000-block initial pages; pages are split further when the provider rejects a range.
+Transaction receipts, block timestamps, and canonical block hashes continue to be verified through the
+configured Arc RPC client. Arc Testnet event discovery continues to use its configured RPC endpoint. An incomplete scan is reported as an error, never as complete analytics.
 
 For faster repeat visits, a complete receipt-verified snapshot and its block/hash checkpoint are stored in
 browser storage under a key scoped to chain, contract, and connected payer. The saved checkpoint is checked

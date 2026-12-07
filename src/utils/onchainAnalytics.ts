@@ -23,6 +23,8 @@ const distributedTopic = toEventSelector(distributedEvent)
 const recipientPayoutTopic = toEventSelector(recipientPayoutEvent)
 
 const INITIAL_LOG_BLOCK_RANGE = 1_000n
+const MAINNET_INITIAL_LOG_BLOCK_RANGE = 10_000n
+const MAINNET_LOG_RPC_URL = 'https://arc-rpc.publicnode.com'
 const MAX_LOG_BLOCK_RANGE = 10_000n
 const RECEIPT_CONCURRENCY = 4
 const RPC_MAX_CONCURRENT_REQUESTS = 1
@@ -231,7 +233,9 @@ function analyticsLogClient(client: PublicClient): PublicClient {
   const cached = analyticsLogClients.get(client)
   if (cached) return cached
 
-  const url = rpcEndpointUrl(client)
+  const url = client.chain?.id === ARC_MAINNET_CHAIN_ID
+    ? MAINNET_LOG_RPC_URL
+    : rpcEndpointUrl(client)
   if (!url || !client.chain || client.transport?.type !== 'http') return client
 
   const logClient = createPublicClient({
@@ -1871,7 +1875,7 @@ async function performOnchainScan(
   }
 
   const logsClient = analyticsLogClient(client)
-  const endpointKey = rpcEndpointKey(client, chainId)
+  const endpointKey = rpcEndpointKey(logsClient, chainId)
   const key = cacheKey(options)
   const memoryCache = forceRescan ? undefined : scanCaches.get(key)
   const cacheRead = readOnchainScanCache(options)
@@ -2055,7 +2059,13 @@ async function performOnchainScan(
   const totalBlocks = latestBlock >= scanFromBlock ? latestBlock - scanFromBlock + 1n : 0n
   let blocksScanned = 0n
   let receiptsChecked = 0
-  let adaptiveBlockRange = previous?.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE
+  let adaptiveBlockRange = previous?.adaptiveBlockRange ?? (
+    logsClient !== client ? MAINNET_INITIAL_LOG_BLOCK_RANGE : INITIAL_LOG_BLOCK_RANGE
+  )
+  // Upgrade checkpoints created before Mainnet log queries used the dedicated provider.
+  if (logsClient !== client && adaptiveBlockRange === INITIAL_LOG_BLOCK_RANGE) {
+    adaptiveBlockRange = MAINNET_INITIAL_LOG_BLOCK_RANGE
+  }
   const recordsById = new Map<string, OnchainDistributionRecord>(
     (previous?.records ?? []).map((record) => [record.id, record]),
   )

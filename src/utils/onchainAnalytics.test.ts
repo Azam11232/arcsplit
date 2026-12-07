@@ -143,8 +143,7 @@ function persistAnalyticsCache(
 }
 
 describe('on-chain ArcSplit analytics', () => {
-  it('creates a dedicated HTTP log client for transports with top-level type and URL', async () => {
-    const rpcUrl = 'https://analytics-rpc.example.test'
+  it('uses PublicNode for dedicated Arc Mainnet log queries', async () => {
     const address = '0x8888888888888888888888888888888888888888' as Address
     const chain = defineChain({
       id: 5042,
@@ -184,7 +183,7 @@ describe('on-chain ArcSplit analytics', () => {
 
       expect(result.records).toHaveLength(0)
       expect(fetchRpc).toHaveBeenCalledTimes(1)
-      expect(new URL(String(fetchRpc.mock.calls[0]?.[0])).origin).toBe(rpcUrl)
+      expect(new URL(String(fetchRpc.mock.calls[0]?.[0])).origin).toBe('https://arc-rpc.publicnode.com')
       expect(originalGetLogs).not.toHaveBeenCalled()
     } finally {
       vi.unstubAllGlobals()
