@@ -242,72 +242,6 @@ function analyticsLogClient(client: PublicClient): PublicClient {
   return logClient
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
-}
-
-async function arcMainnetDistributedLogs(
-  contractAddress: Address,
-  payer: Address,
-  fromBlock: bigint,
-  toBlock: bigint,
-): Promise<EventLog[]> {
-  const response = await fetch('/api/arc-mainnet-logs', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contractAddress,
-      payer,
-      fromBlock: fromBlock.toString(),
-      toBlock: toBlock.toString(),
-    }),
-  })
-  const body: unknown = await response.json()
-  if (!response.ok) {
-    const message = isRecord(body) && typeof body.error === 'string'
-      ? body.error
-      : `Arc Mainnet analytics returned HTTP ${response.status}.`
-    throw new Error(message)
-  }
-  if (!isRecord(body) || !Array.isArray(body.logs)) {
-    throw new Error('Arc Mainnet analytics returned an invalid log response.')
-  }
-
-  return body.logs.map((value): EventLog => {
-    if (!isRecord(value)
-      || typeof value.address !== 'string'
-      || !isAddress(value.address)
-      || typeof value.blockNumber !== 'string'
-      || !/^0x[0-9a-f]+$/i.test(value.blockNumber)
-      || !isHash(value.blockHash)
-      || typeof value.logIndex !== 'string'
-      || !/^0x[0-9a-f]+$/i.test(value.logIndex)
-      || !isHash(value.transactionHash)
-      || typeof value.data !== 'string'
-      || !/^0x(?:[0-9a-f]{2})*$/i.test(value.data)
-      || !Array.isArray(value.topics)
-      || value.topics.length === 0
-      || !value.topics.every((topic) =>
-        typeof topic === 'string' && /^0x[0-9a-f]{64}$/i.test(topic))) {
-      throw new Error('Arc Mainnet analytics returned an invalid event log.')
-    }
-
-    const logIndex = Number(BigInt(value.logIndex))
-    if (!Number.isSafeInteger(logIndex)) {
-      throw new Error('Arc Mainnet analytics returned an invalid log index.')
-    }
-    return {
-      address: value.address as Address,
-      blockNumber: BigInt(value.blockNumber),
-      blockHash: value.blockHash,
-      logIndex,
-      transactionHash: value.transactionHash,
-      data: value.data as Hex,
-      topics: value.topics as [Hex, ...Hex[]],
-    }
-  })
-}
-
 function withAnalyticsScanLimit<T>(endpoint: string, scan: () => Promise<T>): Promise<T> {
   const previous = analyticsScanTails.get(endpoint) ?? Promise.resolve()
   const current = previous.catch(() => undefined).then(scan)
@@ -1932,8 +1866,6 @@ async function performOnchainScan(
   options: OnchainScanOptions,
 ): Promise<OnchainScanResult> {
   const { chainId, contractAddress, networkName, payer, forceRescan, onProgress } = options
-  const useMainnetLogProxy = chainId === ARC_MAINNET_CHAIN_ID
-    && client.chain?.id === ARC_MAINNET_CHAIN_ID
   if (!isAddress(contractAddress) || !isAddress(payer)) {
     throw new Error('A valid ArcSplit contract and payer address are required for analytics.')
   }
@@ -2145,15 +2077,13 @@ async function performOnchainScan(
     let logs: EventLog[]
     try {
       logs = await requestWithRetry('Reading ArcSplit distribution logs', () =>
-        useMainnetLogProxy
-          ? arcMainnetDistributedLogs(contractAddress, payer, fromBlock, toBlock)
-          : logsClient.getLogs({
-            address: contractAddress,
-            event: distributedEvent,
-            args: { payer },
-            fromBlock,
-            toBlock,
-          }), { method: 'eth_getLogs', contractAddress, endpointKey, fromBlock, toBlock })
+        logsClient.getLogs({
+          address: contractAddress,
+          event: distributedEvent,
+          args: { payer },
+          fromBlock,
+          toBlock,
+        }), { method: 'eth_getLogs', contractAddress, endpointKey, fromBlock, toBlock })
     } catch (error) {
       if (error instanceof RpcRateLimitError) {
         throw new RpcRateLimitError(

@@ -22,11 +22,9 @@ Analytics scan the configured ArcSplit contract's `Distributed` and `RecipientPa
 deployment block through the current chain head. Each event is matched by log index to a successful
 transaction receipt, and the receipt's block hash is checked against the canonical block. Its payout count
 and sum must reconcile with the distribution event; multiple distributions in one transaction remain
-separate records. Chart dates use verified block timestamps. Arc Mainnet event logs are fetched through a
-Vercel serverless function using Etherscan API V2, filtered by the configured ArcSplit contract and indexed
-payer. The function recursively splits ranges that reach Etherscan's 1,000-log response limit. Arc Testnet
-continues to use its existing RPC log implementation. Historical analytics require RPC support for
-historical contract-code queries. An incomplete scan is reported as an error, never as complete analytics.
+separate records. Chart dates use verified block timestamps. Log scans use 10,000-block pages and split
+further when an RPC rejects a range; historical analytics require RPC support for historical contract-code
+and event-log queries. An incomplete scan is reported as an error, never as complete analytics.
 
 For faster repeat visits, a complete receipt-verified snapshot and its block/hash checkpoint are stored in
 browser storage under a key scoped to chain, contract, and connected payer. The saved checkpoint is checked
@@ -132,16 +130,6 @@ Testnet contract address.
 
 
 Never commit private keys, API secrets, or your actual `.env` file.
-
-### Vercel Mainnet analytics configuration
-
-In the Vercel project, open **Settings → Environment Variables** and add
-`ETHERSCAN_API_KEY` with your Etherscan API key for the environments where the app is deployed. Redeploy
-after adding or changing the value. The key is read only by `api/arc-mainnet-logs.ts`; do not name it with
-a `VITE_` prefix or add it to frontend configuration, since Vite variables are included in the browser
-bundle. Without this server-side variable, Arc Mainnet analytics returns a configuration error; Testnet
-analytics continues to use its RPC. The Vite `bun run dev` server does not run Vercel functions; use
-`vercel dev` with `ETHERSCAN_API_KEY` set in the server environment to test Mainnet analytics locally.
 
 #### Prepared Mainnet deployment
 
