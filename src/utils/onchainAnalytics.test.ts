@@ -129,8 +129,8 @@ function persistAnalyticsCache(
   address: Address,
   records: Array<ReturnType<typeof verifyDistributionReceipt>>,
 ) {
-  storage.setItem(`arcsplit:onchain-analytics:v2:5042:${address}:${payer}`, JSON.stringify({
-    version: 2,
+  storage.setItem(`arcsplit:onchain-analytics:v3:5042:${address}:${payer}`, JSON.stringify({
+    version: 3,
     complete: true,
     chainId: 5042,
     contractAddress: address,
@@ -410,7 +410,7 @@ describe('on-chain ArcSplit analytics', () => {
     const rangeContract = '0x7878787878787878787878787878787878787878' as Address
     const storage = createMemoryStorage()
     vi.stubGlobal('localStorage', storage)
-    let latestBlock = 999n
+    let latestBlock = 9_999n
     const requests: Array<{ fromBlock: bigint; toBlock: bigint }> = []
     const client = {
       getBlockNumber: vi.fn(() => Promise.resolve(latestBlock)),
@@ -418,7 +418,7 @@ describe('on-chain ArcSplit analytics', () => {
       getBytecode: vi.fn(() => Promise.resolve('0x6000')),
       getLogs: vi.fn(({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
         requests.push({ fromBlock, toBlock })
-        if (toBlock - fromBlock + 1n > 250n) {
+        if (toBlock - fromBlock + 1n > 5_000n) {
           return Promise.reject(new Error('Request exceeds defined limit'))
         }
         return Promise.resolve([])
@@ -431,23 +431,41 @@ describe('on-chain ArcSplit analytics', () => {
       contractAddress: rangeContract,
       payer,
     }
+    storage.setItem(
+      `arcsplit:onchain-analytics:v2:5042:${rangeContract}:${payer}`,
+      JSON.stringify({
+        version: 2,
+        complete: true,
+        chainId: 5042,
+        contractAddress: rangeContract,
+        payer,
+        deploymentBlock: '0',
+        scannedThroughBlock: '999',
+        scannedThroughHash: blockHash,
+        adaptiveBlockRange: '1000',
+        records: [],
+      }),
+    )
 
     try {
       const result = await scanOnchainDistributions(client, options)
 
-      expect(requests[0]).toEqual({ fromBlock: 0n, toBlock: 999n })
-      expect(requests).toContainEqual({ fromBlock: 0n, toBlock: 499n })
-      expect(requests).toContainEqual({ fromBlock: 0n, toBlock: 249n })
-      expect(result.coverage.scannedThroughBlock).toBe(999n)
-      expect(result.adaptiveBlockRange).toBe(250n)
-      expect(readOnchainScanCache(options).snapshot?.adaptiveBlockRange).toBe(250n)
+      expect(requests[0]).toEqual({ fromBlock: 0n, toBlock: 9_999n })
+      expect(requests).toContainEqual({ fromBlock: 0n, toBlock: 4_999n })
+      expect(requests).toContainEqual({ fromBlock: 5_000n, toBlock: 9_999n })
+      expect(result.coverage.scannedThroughBlock).toBe(9_999n)
+      expect(result.adaptiveBlockRange).toBe(5_000n)
+      expect(readOnchainScanCache(options).snapshot?.adaptiveBlockRange).toBe(5_000n)
+      expect(JSON.parse(storage.getItem(
+        `arcsplit:onchain-analytics:v3:5042:${rangeContract}:${payer}`,
+      ) ?? '{}')).toMatchObject({ version: 3, adaptiveBlockRange: '5000' })
 
-      latestBlock = 1_249n
+      latestBlock = 14_999n
       const extended = await scanOnchainDistributions(client, options)
 
-      expect(requests[requests.length - 1]).toEqual({ fromBlock: 1_000n, toBlock: 1_249n })
-      expect(extended.coverage.scannedThroughBlock).toBe(1_249n)
-      expect(extended.adaptiveBlockRange).toBe(250n)
+      expect(requests[requests.length - 1]).toEqual({ fromBlock: 10_000n, toBlock: 14_999n })
+      expect(extended.coverage.scannedThroughBlock).toBe(14_999n)
+      expect(extended.adaptiveBlockRange).toBe(5_000n)
     } finally {
       vi.unstubAllGlobals()
     }
@@ -585,7 +603,7 @@ describe('on-chain ArcSplit analytics', () => {
       )
     })
     persistAnalyticsCache(storage, performanceContract, records)
-    const cacheKey = `arcsplit:onchain-analytics:v2:5042:${performanceContract}:${payer}`
+    const cacheKey = `arcsplit:onchain-analytics:v3:5042:${performanceContract}:${payer}`
     const cache = JSON.parse(storage.getItem(cacheKey) ?? '{}')
     cache.scannedThroughBlock = '30'
     storage.setItem(cacheKey, JSON.stringify(cache))
@@ -762,9 +780,9 @@ describe('on-chain ArcSplit analytics', () => {
       payer,
       { chainId: 5042, networkName: 'Arc Mainnet', contractAddress: contract },
     )
-    const key = `arcsplit:onchain-analytics:v2:5042:${contract}:${payer}`
+    const key = `arcsplit:onchain-analytics:v3:5042:${contract}:${payer}`
     storage.setItem(key, JSON.stringify({
-      version: 2,
+      version: 3,
       complete: true,
       recordsPreviouslyReceiptVerified: true,
       chainId: 5042,
@@ -799,7 +817,7 @@ describe('on-chain ArcSplit analytics', () => {
     }, storage).snapshot).toBeUndefined()
 
     storage.setItem(key, JSON.stringify({
-      version: 2,
+      version: 3,
       complete: true,
       recordsPreviouslyReceiptVerified: true,
       chainId: 5042,
@@ -821,7 +839,7 @@ describe('on-chain ArcSplit analytics', () => {
 
     for (const provenanceMarker of [true, false]) {
       storage.setItem(key, JSON.stringify({
-        version: 2,
+        version: 3,
         complete: true,
         recordsPreviouslyReceiptVerified: provenanceMarker,
         chainId: 5042,
@@ -848,7 +866,7 @@ describe('on-chain ArcSplit analytics', () => {
 
     for (const provenanceMarker of [true, false]) {
       storage.setItem(key, JSON.stringify({
-        version: 2,
+        version: 3,
         complete: true,
         recordsPreviouslyReceiptVerified: provenanceMarker,
         chainId: 5042,
@@ -879,7 +897,7 @@ describe('on-chain ArcSplit analytics', () => {
     }
 
     storage.setItem(key, JSON.stringify({
-      version: 2,
+      version: 3,
       complete: true,
       chainId: 5042,
       contractAddress: contract,
@@ -912,8 +930,8 @@ describe('on-chain ArcSplit analytics', () => {
         payer,
         { chainId: 5042, networkName: 'Arc Mainnet', contractAddress: incrementalContract },
       )
-      storage.setItem(`arcsplit:onchain-analytics:v2:5042:${incrementalContract}:${payer}`, JSON.stringify({
-        version: 2,
+      storage.setItem(`arcsplit:onchain-analytics:v3:5042:${incrementalContract}:${payer}`, JSON.stringify({
+        version: 3,
         complete: true,
         recordsPreviouslyReceiptVerified: true,
         chainId: 5042,
@@ -1164,7 +1182,7 @@ describe('on-chain ArcSplit analytics', () => {
         verificationStatus: 'receipt-verified',
       })
       expect(JSON.parse(storage.getItem(
-        `arcsplit:onchain-analytics:v2:5042:${recoveryContract}:${payer}`,
+        `arcsplit:onchain-analytics:v3:5042:${recoveryContract}:${payer}`,
       ) ?? '{}').receiptRetryStates).toEqual({})
     } finally {
       vi.unstubAllGlobals()
@@ -1215,7 +1233,7 @@ describe('on-chain ArcSplit analytics', () => {
         message: expect.stringContaining('Transaction receipt'),
       })])
 
-      const cacheKey = `arcsplit:onchain-analytics:v2:5042:${missingContract}:${payer}`
+      const cacheKey = `arcsplit:onchain-analytics:v3:5042:${missingContract}:${payer}`
       const persisted = JSON.parse(storage.getItem(cacheKey) ?? '{}')
       expect(persisted.receiptRetryStates[txHash]).toMatchObject({ attempts: 1 })
       expect(persisted.receiptRetryStates[txHash].retryAfter).toBeGreaterThan(Date.now())
@@ -1263,7 +1281,7 @@ describe('on-chain ArcSplit analytics', () => {
       })
 
       expect(result.pendingReceipts).toHaveLength(2)
-      const cacheKey = `arcsplit:onchain-analytics:v2:5042:${missingContract}:${payer}`
+      const cacheKey = `arcsplit:onchain-analytics:v3:5042:${missingContract}:${payer}`
       const persisted = JSON.parse(storage.getItem(cacheKey) ?? '{}')
       expect(persisted.receiptRetryStates[txHash].attempts).toBe(1)
     } finally {
@@ -1321,9 +1339,9 @@ describe('on-chain ArcSplit analytics', () => {
         payer,
         { chainId: 5042, networkName: 'Arc Mainnet', contractAddress: reorgContract },
       )
-      const key = `arcsplit:onchain-analytics:v2:5042:${reorgContract}:${payer}`
+      const key = `arcsplit:onchain-analytics:v3:5042:${reorgContract}:${payer}`
       storage.setItem(key, JSON.stringify({
-        version: 2,
+        version: 3,
         complete: true,
         recordsPreviouslyReceiptVerified: true,
         chainId: 5042,
@@ -1383,9 +1401,9 @@ describe('on-chain ArcSplit analytics', () => {
         payer,
         { chainId: 5042, networkName: 'Arc Mainnet', contractAddress: tamperedContract },
       )
-      const key = `arcsplit:onchain-analytics:v2:5042:${tamperedContract}:${payer}`
+      const key = `arcsplit:onchain-analytics:v3:5042:${tamperedContract}:${payer}`
       storage.setItem(key, JSON.stringify({
-        version: 2,
+        version: 3,
         complete: true,
         recordsPreviouslyReceiptVerified: true,
         chainId: 5042,
@@ -1725,7 +1743,7 @@ describe('on-chain ArcSplit analytics', () => {
     }
     vi.stubGlobal('localStorage', storage)
     persistAnalyticsCache(storage, rateLimitedContract, [verifiedRecord])
-    const cacheKey = `arcsplit:onchain-analytics:v2:5042:${rateLimitedContract}:${payer}`
+    const cacheKey = `arcsplit:onchain-analytics:v3:5042:${rateLimitedContract}:${payer}`
     const cached = JSON.parse(storage.getItem(cacheKey) ?? '{}')
     cached.scannedThroughBlock = '34538554'
     cached.adaptiveBlockRange = '100'
@@ -1987,7 +2005,7 @@ describe('on-chain ArcSplit analytics', () => {
     const address = '0x5555555555555555555555555555555555555555' as Address
     const storage = createMemoryStorage()
     vi.stubGlobal('localStorage', storage)
-    const cacheKey = `arcsplit:onchain-analytics:v2:5042002:${address}:${payer}`
+    const cacheKey = `arcsplit:onchain-analytics:v3:5042002:${address}:${payer}`
     const getLogs = vi.fn()
       .mockRejectedValueOnce(new Error('historical log service unavailable'))
       .mockRejectedValueOnce(new Error('historical log service unavailable'))

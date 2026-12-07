@@ -22,7 +22,7 @@ const recipientPayoutEvent = parseAbiItem(
 const distributedTopic = toEventSelector(distributedEvent)
 const recipientPayoutTopic = toEventSelector(recipientPayoutEvent)
 
-const INITIAL_LOG_BLOCK_RANGE = 1_000n
+const INITIAL_LOG_BLOCK_RANGE = 10_000n
 const MAX_LOG_BLOCK_RANGE = 10_000n
 const RECEIPT_CONCURRENCY = 4
 const RPC_MAX_CONCURRENT_REQUESTS = 1
@@ -37,7 +37,7 @@ const RPC_RATE_LIMIT_SCAN_COOLDOWN_MS = 5_000
 const RECEIPT_RETRY_BASE_COOLDOWN_MS = 60_000
 const RECEIPT_RETRY_MAX_COOLDOWN_MS = 30 * 60_000
 const RECEIPT_RETRY_MAX_ATTEMPTS = 6
-const CACHE_VERSION = 2
+const CACHE_VERSION = 3
 const CACHE_PREFIX = 'arcsplit:onchain-analytics'
 
 type EventLog = {
