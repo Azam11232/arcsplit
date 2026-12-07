@@ -9,7 +9,11 @@ import {
   TransactionReceiptNotFoundError,
 } from 'viem'
 import type { Address, Hash, Hex, PublicClient } from 'viem'
-import { ARCSPLIT_MAINNET_LEGACY_ADDRESS, getArcNetwork } from './arcsplit'
+import {
+  ARCSPLIT_MAINNET_LEGACY_ADDRESS,
+  ARCSPLIT_MAINNET_NEXT_ADDRESS,
+  getArcNetwork,
+} from './arcsplit'
 import { calculateSplitAnalytics } from './analytics'
 import {
   mergeOnchainAndLocalHistory,
@@ -143,12 +147,12 @@ function persistAnalyticsCache(
 }
 
 describe('on-chain ArcSplit analytics', () => {
-  it('creates a dedicated HTTP log client for transports with top-level type and URL', async () => {
+  it('keeps Arc Testnet analytics logs on its dedicated RPC client', async () => {
     const rpcUrl = 'https://analytics-rpc.example.test'
     const address = '0x8888888888888888888888888888888888888888' as Address
     const chain = defineChain({
-      id: 5042,
-      name: 'Arc Mainnet',
+      id: 5042002,
+      name: 'Arc Testnet',
       nativeCurrency: { name: 'USDC', symbol: 'USDC', decimals: 18 },
       rpcUrls: { default: { http: ['https://fallback-rpc.example.test'] } },
     })
@@ -176,8 +180,8 @@ describe('on-chain ArcSplit analytics', () => {
 
     try {
       const result = await scanOnchainDistributions(client, {
-        chainId: 5042,
-        networkName: 'Arc Mainnet',
+        chainId: 5042002,
+        networkName: 'Arc Testnet',
         contractAddress: address,
         payer,
       })
@@ -185,6 +189,52 @@ describe('on-chain ArcSplit analytics', () => {
       expect(result.records).toHaveLength(0)
       expect(fetchRpc).toHaveBeenCalledTimes(1)
       expect(new URL(String(fetchRpc.mock.calls[0]?.[0])).origin).toBe(rpcUrl)
+      expect(originalGetLogs).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('uses the serverless Etherscan proxy for Arc Mainnet event logs', async () => {
+    const address = ARCSPLIT_MAINNET_NEXT_ADDRESS
+    const chain = defineChain({
+      id: 5042,
+      name: 'Arc Mainnet',
+      nativeCurrency: { name: 'USDC', symbol: 'USDC', decimals: 18 },
+      rpcUrls: { default: { http: ['https://fallback-rpc.example.test'] } },
+    })
+    const fetchApi = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(JSON.stringify({ logs: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+    const originalGetLogs = vi.fn(async () => [])
+    vi.stubGlobal('fetch', fetchApi)
+    const client = {
+      chain,
+      transport: { type: 'http', url: 'https://analytics-rpc.example.test' },
+      getBlockNumber: vi.fn(async () => 10n),
+      getBlock: vi.fn(async () => ({ timestamp, hash: blockHash })),
+      getBytecode: vi.fn(async () => '0x6000' as Hex),
+      getLogs: originalGetLogs,
+    } as unknown as PublicClient
+
+    try {
+      await scanOnchainDistributions(client, {
+        chainId: 5042,
+        networkName: 'Arc Mainnet',
+        contractAddress: address,
+        payer,
+      })
+
+      expect(fetchApi).toHaveBeenCalledOnce()
+      expect(fetchApi.mock.calls[0]?.[0]).toBe('/api/arc-mainnet-logs')
+      expect(fetchApi.mock.calls[0]?.[1]?.body).toBe(JSON.stringify({
+        contractAddress: address,
+        payer,
+        fromBlock: '0',
+        toBlock: '10',
+      }))
       expect(originalGetLogs).not.toHaveBeenCalled()
     } finally {
       vi.unstubAllGlobals()
