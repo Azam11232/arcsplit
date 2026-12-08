@@ -324,11 +324,14 @@ describe('History screen', () => {
 
     const { container } = render(<AnalyticsScreen />)
 
-    expect(screen.getByText('Stale cached snapshot · untrusted')).toBeTruthy()
-    expect(screen.getByText(/Browser storage cannot authenticate cached analytics/)).toBeTruthy()
-    expect(container.querySelectorAll('.animate-pulse')).toHaveLength(4)
-    expect(screen.queryByText('Total USDC distributed')).toBeNull()
+    expect(screen.queryByText('Saved activity · not verified')).toBeNull()
+    expect(screen.getByText('Charts and recent distributions will appear after your activity is verified.')).toBeTruthy()
+    expect(container.querySelectorAll('.animate-pulse')).toHaveLength(0)
+    expect(container.querySelectorAll('.animate-spin')).toHaveLength(1)
+    expect(screen.getByLabelText('Analytics dashboard loading')).toBeTruthy()
+    expect(screen.getByText('Total USDC distributed').closest('article')?.textContent).toContain('—')
     expect(screen.queryByText('9.00 USDC')).toBeNull()
+    expect(screen.queryByText(tamperedRecord.txHash)).toBeNull()
     expect(screen.queryByRole('group', { name: /Daily Distributions/ })).toBeNull()
     expect(screen.queryByLabelText('Chart month')).toBeNull()
     expect(tamperedRecord.verificationStatus).toBe('unverified')
@@ -359,15 +362,15 @@ describe('History screen', () => {
     render(<AnalyticsScreen />)
 
     expect(screen.getByRole('heading', { name: 'Payment analytics' })).toBeTruthy()
-    expect(screen.getByText('Revalidating cached transactions')).toBeTruthy()
-    expect(screen.getByText(/Revalidating cached receipts: 25 of 100/)).toBeTruthy()
-    expect(screen.getByRole('progressbar', { name: 'Receipts verified: 25 of 100' }).getAttribute('aria-valuenow')).toBe('25')
-    expect(screen.queryByText('Scanning ArcSplit distribution events…')).toBeNull()
-    expect(screen.queryByText('Total USDC distributed')).toBeNull()
-    expect(screen.getByText('25%')).toBeTruthy()
+    expect(screen.getByText('Verifying saved transactions · 25 of 100')).toBeTruthy()
+    expect(screen.getByRole('status').getAttribute('aria-busy')).toBe('true')
+    expect(screen.getByRole('button', { name: 'Refresh' }).hasAttribute('disabled')).toBe(true)
+    expect(screen.queryByText(/Scanning events:/i)).toBeNull()
+    expect(screen.getByText('Total USDC distributed').closest('article')?.textContent).toContain('—')
+    expect(screen.queryByRole('progressbar')).toBeNull()
   })
 
-  it('shows receipt verification progress instead of completed block progress', () => {
+  it('shows new receipt verification progress instead of completed block progress', () => {
     mocks.onchainAnalytics.mockReturnValue({
       state: {
         status: 'loading',
@@ -391,11 +394,8 @@ describe('History screen', () => {
 
     const { rerender } = render(<AnalyticsScreen />)
 
-    expect(screen.getByText('Verifying on-chain transactions')).toBeTruthy()
-    expect(screen.getByText(/Verifying 25 of 100 transaction receipts/)).toBeTruthy()
-    expect(screen.getByRole('progressbar', { name: 'Receipts verified: 25 of 100' }).getAttribute('aria-valuenow')).toBe('25')
-    expect(screen.queryByText('100%')).toBeNull()
-    expect(screen.queryByText('Total USDC distributed')).toBeNull()
+    expect(screen.getByText('Verifying new transactions · 25 of 100')).toBeTruthy()
+    expect(screen.getByText('Total USDC distributed').closest('article')?.textContent).toContain('—')
 
     mocks.onchainAnalytics.mockReturnValue({
       state: {
@@ -419,9 +419,35 @@ describe('History screen', () => {
     })
     rerender(<AnalyticsScreen />)
 
-    expect(screen.getByText('Confirming on-chain checkpoint')).toBeTruthy()
-    expect(screen.getByText(/confirming canonical chain checkpoints/)).toBeTruthy()
-    expect(screen.queryByText('Total USDC distributed')).toBeNull()
+    expect(screen.getByText('Verifying new transactions · 100 of 100')).toBeTruthy()
+    expect(screen.queryByText(/confirming canonical chain checkpoints/i)).toBeNull()
+    expect(screen.queryByText(/10000/)).toBeNull()
+    expect(screen.getByText('Total USDC distributed').closest('article')?.textContent).toContain('—')
+
+    mocks.onchainAnalytics.mockReturnValue({
+      state: {
+        status: 'loading',
+        contextKey: 'mainnet-wallet',
+        contracts: [],
+        progress: {
+          phase: 'confirming',
+          blocksScanned: 10_000n,
+          totalBlocks: 10_000n,
+          receiptsChecked: 100,
+          totalReceipts: 100,
+        },
+      },
+      retry: vi.fn(),
+      refresh: vi.fn(),
+      network: {
+        name: 'Arc Mainnet',
+        analyticsContractAddresses: [activeMainnetContract],
+      },
+    })
+    rerender(<AnalyticsScreen />)
+
+    expect(screen.getByText('Confirming latest activity…')).toBeTruthy()
+    expect(screen.queryByText(/100 of 100/)).toBeNull()
   })
 
   it('shows block progress only while scanning and omits unavailable progress', () => {
@@ -448,8 +474,10 @@ describe('History screen', () => {
 
     const view = render(<AnalyticsScreen />)
 
-    expect(screen.getByText('Scanning on-chain activity')).toBeTruthy()
-    expect(screen.getByRole('progressbar', { name: 'Blocks scanned: 5000 of 10000' }).getAttribute('aria-valuenow')).toBe('50')
+    expect(screen.getByText('Updating Arc activity…')).toBeTruthy()
+    expect(screen.queryByRole('progressbar')).toBeNull()
+    expect(screen.queryByText(/blocks/i)).toBeNull()
+    expect(screen.queryByText(/0 of 0/)).toBeNull()
 
     mocks.onchainAnalytics.mockReturnValue({
       state: {
@@ -473,9 +501,52 @@ describe('History screen', () => {
     })
     view.rerender(<AnalyticsScreen />)
 
-    expect(screen.getByText('Preparing on-chain analytics')).toBeTruthy()
-    expect(screen.getByText(/Finding the contract deployment block/)).toBeTruthy()
+    expect(screen.getByText('Updating Arc activity…')).toBeTruthy()
+    expect(screen.queryByText(/deployment block/i)).toBeNull()
     expect(screen.queryByRole('progressbar')).toBeNull()
+  })
+
+  it('uses shared theme tokens for the compact sync controls in both themes', () => {
+    const root = document.documentElement
+    const previousTheme = root.getAttribute('data-theme')
+    mocks.onchainAnalytics.mockReturnValue({
+      state: {
+        status: 'loading',
+        contextKey: 'mainnet-wallet',
+        contracts: [],
+        progress: {
+          phase: 'discovering',
+          blocksScanned: 0n,
+          totalBlocks: 0n,
+          receiptsChecked: 0,
+          totalReceipts: 0,
+        },
+      },
+      retry: vi.fn(),
+      refresh: vi.fn(),
+      network: {
+        name: 'Arc Mainnet',
+        analyticsContractAddresses: [activeMainnetContract],
+      },
+    })
+
+    try {
+      for (const theme of ['light', 'dark']) {
+        root.setAttribute('data-theme', theme)
+        const view = render(<AnalyticsScreen />)
+        const status = screen.getByRole('status')
+        const refreshButton = screen.getByRole('button', { name: 'Refresh' })
+
+        expect(root.getAttribute('data-theme')).toBe(theme)
+        expect(status.getAttribute('style')).toContain('var(--muted)')
+        expect(refreshButton.getAttribute('style')).toContain('var(--surface-strong)')
+        expect(screen.getByText('Updating Arc activity…')).toBeTruthy()
+        view.unmount()
+      }
+    } finally {
+      if (previousTheme === null) root.removeAttribute('data-theme')
+      else root.setAttribute('data-theme', previousTheme)
+    }
   })
 
   it('does not use unauthenticated cached records for financial totals', () => {
@@ -502,15 +573,16 @@ describe('History screen', () => {
 
     render(<AnalyticsScreen />)
 
-    expect(screen.getByText(/Browser storage cannot authenticate cached analytics/)).toBeTruthy()
+    expect(screen.getByText("We couldn't update your activity right now. Please try again to load confirmed activity.")).toBeTruthy()
+    expect(screen.queryByText('Saved activity · not verified')).toBeNull()
+    expect(screen.queryByText('1.00 USDC')).toBeNull()
+    expect(screen.queryByText(`0x${'2'.repeat(64)}`)).toBeNull()
     expect(screen.queryByText('Total USDC distributed')).toBeNull()
-    expect(screen.getByRole('heading', {
-      name: 'Stale cached snapshot · untrusted',
-    })).toBeTruthy()
     expect(screen.queryByRole('group', { name: /Daily Distributions/ })).toBeNull()
   })
 
-  it('labels partial contract analytics clearly instead of as complete', () => {
+  it('keeps verified Analytics visible with compact status while a refresh runs', () => {
+    const refresh = vi.fn()
     mocks.onchainAnalytics.mockReturnValue({
       state: {
         status: 'partial',
@@ -544,9 +616,10 @@ describe('History screen', () => {
           },
         ],
         isScanning: true,
+        verifiedContractCount: 1,
       },
       retry: vi.fn(),
-      refresh: vi.fn(),
+      refresh,
       network: {
         name: 'Arc Mainnet',
         analyticsContractAddresses: [
@@ -557,20 +630,196 @@ describe('History screen', () => {
     })
 
     render(<AnalyticsScreen />)
+    fireEvent.change(screen.getByLabelText('Date range'), { target: { value: 'all' } })
 
-    expect(screen.getByRole('alert').textContent).toContain('Partial verified results')
-    expect(screen.getByRole('alert').textContent).toContain('Still scanning')
-    expect(screen.getByText('Contract scan status')).toBeTruthy()
-    expect(screen.getByText(/Revalidating cached receipts: 2 of 5/)).toBeTruthy()
-    expect(screen.getByText('0xF13199D9bbf965eE10f41b531Ee4aa660bB54738')).toBeTruthy()
-    expect(screen.getByText(/across 1 of 2 contracts/)).toBeTruthy()
+    expect(screen.getByText('Verifying saved transactions · 2 of 5')).toBeTruthy()
+    expect(screen.getByText('Showing confirmed activity while the rest updates.')).toBeTruthy()
+    expect(screen.queryByText('Contract scan status')).toBeNull()
+    expect(screen.queryByText(/0xF13199D9bbf965eE10f41b531Ee4aa660bB54738/)).toBeNull()
+    expect(screen.queryByText(/through block|scanning events|0 of 0/i)).toBeNull()
+    const refreshButton = screen.getByRole('button', { name: 'Refresh' })
+    expect(refreshButton.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(refreshButton)
+    expect(refresh).not.toHaveBeenCalled()
     expect(screen.getByText('Total USDC distributed').closest('article')?.textContent).toContain('1.00 USDC')
+    expect(screen.getByRole('group', { name: /Daily Distributions/ })).toBeTruthy()
+  })
+
+  it('keeps verified totals visible and offers a friendly retry after sync failure', () => {
+    const retry = vi.fn()
+    mocks.onchainAnalytics.mockReturnValue({
+      state: {
+        status: 'partial',
+        contextKey: 'mainnet-wallet',
+        records: [confirmedDistribution(`0x${'8'.repeat(64)}`)],
+        deploymentBlock: 1n,
+        scannedThroughBlock: 100n,
+        warning: 'Synchronization failed: Request exceeds defined limit at 0x7777777777777777777777777777777777777777.',
+        progress: {
+          phase: 'scanning',
+          blocksScanned: 0n,
+          totalBlocks: 0n,
+          receiptsChecked: 0,
+          totalReceipts: 0,
+        },
+        contracts: [],
+        isScanning: false,
+        verifiedContractCount: 1,
+        syncError: true,
+      },
+      retry,
+      refresh: retry,
+      network: {
+        name: 'Arc Mainnet',
+        analyticsContractAddresses: [activeMainnetContract],
+      },
+    })
+
+    render(<AnalyticsScreen />)
+    fireEvent.change(screen.getByLabelText('Date range'), { target: { value: 'all' } })
+
+    expect(screen.getByText("We couldn't update your activity right now. Showing your last verified data.")).toBeTruthy()
+    expect(screen.queryByText('Technical details')).toBeNull()
+    expect(screen.queryByText(/0x7777777777777777777777777777777777777777/)).toBeNull()
+    expect(screen.queryByText('Contract scan status')).toBeNull()
+    expect(screen.queryByText(/through block/i)).toBeNull()
+    expect(screen.getByText('Total USDC distributed').closest('article')?.textContent).toContain('1.00 USDC')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(retry).toHaveBeenCalledOnce()
+  })
+
+  it('shows a loading-state contract failure without exposing RPC details', () => {
+    const retry = vi.fn()
+    const failedContract = '0x7777777777777777777777777777777777777777'
+    mocks.onchainAnalytics.mockReturnValue({
+      state: {
+        status: 'loading',
+        contextKey: 'mainnet-wallet',
+        progress: {
+          phase: 'scanning',
+          blocksScanned: 0n,
+          totalBlocks: 10n,
+          receiptsChecked: 0,
+          totalReceipts: 0,
+        },
+        contracts: [
+          { contractAddress: failedContract, status: 'failed', error: 'HTTP 429 at RPC URL' },
+          {
+            contractAddress: '0x8888888888888888888888888888888888888888',
+            status: 'scanning',
+          },
+        ],
+      },
+      retry,
+      refresh: vi.fn(),
+      network: {
+        name: 'Arc Mainnet',
+        analyticsContractAddresses: [activeMainnetContract, failedContract],
+      },
+    })
+
+    render(<AnalyticsScreen />)
+
+    expect(screen.getByRole('alert').textContent).toContain(
+      'Some contract scans failed. Other scans are continuing; verified activity remains available.',
+    )
+    expect(screen.queryByText(new RegExp(failedContract))).toBeNull()
+    expect(screen.queryByText(/HTTP 429|RPC URL/i)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(retry).toHaveBeenCalledOnce()
+  })
+
+  it('shows a friendly partial contract failure immediately without hiding verified data', () => {
+    const retry = vi.fn()
+    const failedContract = '0x7777777777777777777777777777777777777777'
+    const root = document.documentElement
+    const previousTheme = root.getAttribute('data-theme')
+    mocks.onchainAnalytics.mockReturnValue({
+      state: {
+        status: 'partial',
+        contextKey: 'mainnet-wallet',
+        records: [confirmedDistribution(`0x${'7'.repeat(64)}`)],
+        deploymentBlock: 1n,
+        scannedThroughBlock: 100n,
+        warning: `Failed: ${failedContract}: rate limit at ${failedContract}.`,
+        progress: {
+          phase: 'scanning',
+          blocksScanned: 5n,
+          totalBlocks: 10n,
+          receiptsChecked: 0,
+          totalReceipts: 0,
+        },
+        contracts: [
+          { contractAddress: activeMainnetContract, status: 'verified' },
+          { contractAddress: failedContract, status: 'failed', error: `RPC error at ${failedContract}` },
+          {
+            contractAddress: '0x8888888888888888888888888888888888888888',
+            status: 'scanning',
+          },
+        ],
+        isScanning: true,
+        verifiedContractCount: 1,
+      },
+      retry,
+      refresh: vi.fn(),
+      network: {
+        name: 'Arc Mainnet',
+        analyticsContractAddresses: [activeMainnetContract, failedContract],
+      },
+    })
+
+    try {
+      for (const theme of ['light', 'dark']) {
+        root.setAttribute('data-theme', theme)
+        const view = render(<AnalyticsScreen />)
+        fireEvent.change(screen.getByLabelText('Date range'), { target: { value: 'all' } })
+
+        expect(screen.getByRole('alert').textContent).toContain(
+          'Some contract scans failed. Verified activity from other contracts remains visible while scanning continues.',
+        )
+        expect(screen.queryByText(new RegExp(failedContract))).toBeNull()
+        expect(screen.queryByText(/rate limit/i)).toBeNull()
+        expect(screen.getByText('Total USDC distributed').closest('article')?.textContent).toContain('1.00 USDC')
+        expect(screen.getByRole('group', { name: /Daily Distributions/ })).toBeTruthy()
+        expect(screen.getByRole('alert').getAttribute('style')).toContain('var(--danger-surface)')
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+        expect(retry).toHaveBeenCalledTimes(theme === 'light' ? 1 : 2)
+        view.unmount()
+      }
+    } finally {
+      if (previousTheme === null) root.removeAttribute('data-theme')
+      else root.setAttribute('data-theme', previousTheme)
+    }
   })
 
   it('shows an empty state when there are no confirmed payments', () => {
     render(<HistoryScreen />)
     expect(screen.getByText('No saved transactions yet')).toBeTruthy()
     expect(screen.queryByRole('group', { name: 'Verified daily distributions, last 7 UTC days' })).toBeNull()
+  })
+
+  it('renders locally saved transactions without invoking Analytics or RPC synchronization', () => {
+    const txHash = `0x${'a'.repeat(64)}` as `0x${string}`
+    addHistoryEntry('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ARC_MAINNET_CHAIN_ID, {
+      txHash,
+      chainId: ARC_MAINNET_CHAIN_ID,
+      status: 'success',
+      contractAddress: activeMainnetContract,
+      mode: 'fixed',
+      totalRaw: '1500000',
+      recipients: [{ address: alice, amountRaw: '1500000' }],
+    })
+    mocks.onchainAnalytics.mockImplementation(() => {
+      throw new Error('History must not start Analytics synchronization')
+    })
+
+    render(<HistoryScreen />)
+
+    expect(screen.getAllByText('1.50 USDC')).toHaveLength(2)
+    expect(screen.getByRole('link', { name: /view transaction/i }).getAttribute('href')).toContain(txHash)
+    expect(screen.getByRole('button', { name: /download pdf/i })).toBeTruthy()
+    expect(mocks.onchainAnalytics).not.toHaveBeenCalled()
+    expect(screen.queryByText(/RPC|synchroniz|unverified|partial verified results/i)).toBeNull()
   })
 
   it('renders confirmed payment details and a transaction link', () => {
@@ -805,7 +1054,7 @@ describe('History screen', () => {
     expect(getHistory('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 5042)).toHaveLength(2)
     expect(screen.getByText('Local-only saved records')).toBeTruthy()
     expect(screen.getByText(/excluded from analytics/i)).toBeTruthy()
-    expect(screen.getByText(/Complete on-chain scan/)).toBeTruthy()
+    expect(screen.getByText('Verified on-chain activity')).toBeTruthy()
     expect(screen.queryByRole('group', { name: 'Verified daily distribution trend, last 7 UTC days' })).toBeNull()
     expect(screen.queryByText('Weekly distributions')).toBeNull()
     expect(screen.getByText('Every UTC calendar day in the selected month; inactive days stay visible.')).toBeTruthy()
@@ -860,17 +1109,15 @@ describe('History screen', () => {
 
     render(<AnalyticsScreen />)
 
-    expect(screen.getByText('On-chain analytics could not be completed')).toBeTruthy()
-    expect(screen.getByText('Stale cached snapshot · untrusted')).toBeTruthy()
-    expect(screen.getByText(/Browser storage cannot authenticate cached analytics/)).toBeTruthy()
-    expect(screen.getByText(/latest update failed; cached financial values remain hidden/i)).toBeTruthy()
+    expect(screen.getByText("We couldn't update your activity right now. Please try again to load confirmed activity.")).toBeTruthy()
+    expect(screen.queryByText('Saved activity · not verified')).toBeNull()
     expect(screen.getByText('Saved records · not verified')).toBeTruthy()
     expect(screen.getByText(/cannot yet be matched against the chain/i)).toBeTruthy()
     expect(screen.queryByRole('group', { name: 'Verified daily distributions, last 7 UTC days' })).toBeNull()
     expect(screen.queryByText('Total USDC distributed')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(retry).toHaveBeenCalledOnce()
-    expect(screen.getByText(/cached financial values remain hidden/i)).toBeTruthy()
+    expect(screen.queryByText('Saved activity · not verified')).toBeNull()
     expect(screen.queryByText('Total USDC distributed')).toBeNull()
   })
 
@@ -1076,6 +1323,7 @@ describe('History screen', () => {
       recipients: [{ address: alice, amountRaw: '1000000' }],
     })
     const view = render(<AnalyticsScreen />)
+    fireEvent.change(screen.getByLabelText('Date range'), { target: { value: 'all' } })
     expect(screen.getByText('Total USDC distributed').closest('article')?.textContent).toContain('1.00 USDC')
 
     mocks.account.mockReturnValue({

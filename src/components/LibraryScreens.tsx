@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
   Activity,
@@ -54,7 +54,6 @@ import {
 } from '@/utils/analytics'
 import type { AnalyticsDateRange, DistributionBucket } from '@/utils/analytics'
 import { useOnchainAnalytics } from '@/hooks/useOnchainAnalytics'
-import type { OnchainContractScanState } from '@/hooks/useOnchainAnalytics'
 import { mergeOnchainAndLocalHistory } from '@/utils/onchainAnalytics'
 import type {
   LocalOnlyDistribution,
@@ -1056,173 +1055,168 @@ function DistributionChart({
   )
 }
 
-function AnalyticsLoading({
+function analyticsSyncLabel(progress: OnchainScanProgress): string {
+  if (progress.phase === 'confirming') return 'Confirming latest activity…'
+
+  const hasReceiptProgress = (
+    progress.phase === 'revalidating' || progress.phase === 'verifying'
+  ) && Number.isFinite(progress.totalReceipts)
+    && progress.totalReceipts > 0
+    && Number.isFinite(progress.receiptsChecked)
+    && progress.receiptsChecked >= 0
+    && progress.receiptsChecked <= progress.totalReceipts
+
+  if (hasReceiptProgress) {
+    const checked = Math.min(progress.receiptsChecked, progress.totalReceipts)
+    const label = progress.phase === 'revalidating'
+      ? 'Verifying saved transactions'
+      : 'Verifying new transactions'
+    return `${label} · ${checked} of ${progress.totalReceipts}`
+  }
+  return 'Updating Arc activity…'
+}
+
+function AnalyticsSyncControls({
+  isSyncing,
   progress,
-  contracts,
-  networkName,
-  snapshot,
-  cacheWarning,
   refresh,
 }: {
-  progress: OnchainScanProgress
-  contracts: OnchainContractScanState[]
-  networkName: string | undefined
-  snapshot?: OnchainScanResult
-  cacheWarning?: string
+  isSyncing: boolean
+  progress?: OnchainScanProgress
   refresh: () => void
 }) {
-  const isScanningBlocks = progress.phase === 'scanning' && progress.totalBlocks > 0n
-  const isVerifyingReceipts = (
-    progress.phase === 'revalidating' || progress.phase === 'verifying'
-  ) && progress.totalReceipts > 0
-  const percentage = isScanningBlocks
-    ? Math.min(100, Number((progress.blocksScanned * 100n) / progress.totalBlocks))
-    : isVerifyingReceipts
-      ? Math.min(100, Math.floor((progress.receiptsChecked * 100) / progress.totalReceipts))
-      : undefined
-  const progressDescription = isScanningBlocks
-    ? `Blocks scanned: ${progress.blocksScanned.toString()} of ${progress.totalBlocks.toString()}`
-    : isVerifyingReceipts
-      ? `Receipts verified: ${progress.receiptsChecked} of ${progress.totalReceipts}`
-      : undefined
-  const phaseTitle = progress.phase === 'discovering'
-    ? 'Preparing on-chain analytics'
-    : progress.phase === 'revalidating'
-      ? 'Revalidating cached transactions'
-      : progress.phase === 'scanning'
-        ? 'Scanning on-chain activity'
-        : progress.totalReceipts > 0 && progress.receiptsChecked < progress.totalReceipts
-          ? 'Verifying on-chain transactions'
-          : 'Confirming on-chain checkpoint'
-  const phaseLabel = progress.phase === 'discovering'
-    ? 'Finding the contract deployment block…'
-    : progress.phase === 'revalidating'
-      ? `Revalidating cached receipts: ${progress.receiptsChecked} of ${progress.totalReceipts}…`
-      : progress.phase === 'scanning'
-        ? 'Scanning ArcSplit distribution events…'
-        : progress.totalReceipts > 0 && progress.receiptsChecked < progress.totalReceipts
-          ? `Verifying ${progress.receiptsChecked} of ${progress.totalReceipts} transaction receipts…`
-          : 'Receipts verified; confirming canonical chain checkpoints…'
-
   return (
-    <div className="space-y-4">
-      <div role="status" aria-live="polite" aria-busy="true" className="rounded-2xl p-4 sm:p-5" style={{ background: 'var(--surface-muted)', border: '1px solid var(--border)' }}>
-        <div className="flex items-start gap-3">
-          <LoaderCircle className="mt-0.5 h-5 w-5 flex-shrink-0 animate-spin" style={{ color: 'var(--accent-hover)' }} aria-hidden="true" />
-          <div className="min-w-0 flex-1">
-            <p className="text-sm font-semibold" style={{ color: 'var(--ink)' }}>{phaseTitle}</p>
-            <p className="mt-1 text-xs" style={{ color: 'var(--muted)' }}>{phaseLabel}{networkName ? ` · ${networkName}` : ''}</p>
-            {percentage !== undefined && (
-              <div className="mt-3">
-                <div
-                  role="progressbar"
-                  aria-label={progressDescription}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={percentage}
-                  aria-valuetext={`${progressDescription} (${percentage}%)`}
-                  className="h-1.5 overflow-hidden rounded-full"
-                  style={{ background: 'var(--border)' }}
-                >
-                  <div
-                    className="h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none"
-                    style={{ width: `${percentage}%`, background: 'var(--accent-gradient)' }}
-                    aria-hidden="true"
-                  />
-                </div>
-                <p className="mt-1.5 flex flex-wrap justify-between gap-x-3 text-[10px] tabular-nums" style={{ color: 'var(--muted)' }}>
-                  <span>{progressDescription}</span>
-                  <span>{percentage}%</span>
-                </p>
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-      {snapshot && (
-        <div className="flex flex-wrap justify-end gap-2">
-          <button
-            type="button"
-            onClick={refresh}
-            className="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold"
-            style={{ color: 'var(--ink)', background: 'var(--surface-strong)', border: '1px solid var(--border-strong)' }}
-          >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            Refresh
-          </button>
-        </div>
-      )}
-      {snapshot && (
-        <StaleCacheNotice />
-      )}
-      <ContractScanStatusList contracts={contracts} />
-      {cacheWarning && (
-        <p role="status" className="rounded-xl p-3 text-xs" style={{ color: 'var(--muted)', background: 'var(--surface-muted)' }}>
-          {cacheWarning}
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      {isSyncing ? (
+        <p role="status" aria-live="polite" aria-busy="true" className="inline-flex min-h-9 items-center gap-2 text-xs font-medium" style={{ color: 'var(--muted)' }}>
+          <LoaderCircle className="h-4 w-4 animate-spin" style={{ color: 'var(--accent-hover)' }} aria-hidden="true" />
+          {progress ? analyticsSyncLabel(progress) : 'Updating Arc activity…'}
         </p>
-      )}
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-hidden="true">
-        {[1, 2, 3].map((item) => (
-          <div key={item} className="h-32 animate-pulse rounded-2xl" style={{ background: 'var(--surface-muted)', border: '1px solid var(--border)' }} />
-        ))}
-      </div>
-      <div className="grid gap-4" aria-hidden="true">
-        <div className="h-64 animate-pulse rounded-2xl" style={{ background: 'var(--surface-muted)', border: '1px solid var(--border)' }} />
-      </div>
+      ) : <span aria-hidden="true" />}
+      <button
+        type="button"
+        onClick={refresh}
+        disabled={isSyncing}
+        aria-busy={isSyncing}
+        className="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+        style={{ color: 'var(--ink)', background: 'var(--surface-strong)', border: '1px solid var(--border-strong)' }}
+      >
+        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+        Refresh
+      </button>
     </div>
   )
 }
 
-function contractPhaseLabel(progress: OnchainScanProgress | undefined): string {
-  if (!progress) return 'Waiting to start'
-  if (progress.phase === 'discovering') return 'Finding deployment block'
-  if (progress.phase === 'revalidating') {
-    return `Revalidating cached receipts: ${progress.receiptsChecked} of ${progress.totalReceipts}`
-  }
-  if (progress.phase === 'scanning') {
-    return `Scanning events: ${progress.blocksScanned.toString()} of ${progress.totalBlocks.toString()} blocks`
-  }
-  return `Verifying receipts: ${progress.receiptsChecked} of ${progress.totalReceipts}`
+function AnalyticsLoading({
+  progress,
+  refresh,
+  retry,
+  failedContractCount,
+}: {
+  progress: OnchainScanProgress
+  refresh: () => void
+  retry: () => void
+  failedContractCount: number
+}) {
+  return (
+    <div className="space-y-4">
+      <AnalyticsSyncControls isSyncing progress={progress} refresh={refresh} />
+      {failedContractCount > 0 && (
+        <AnalyticsSyncFailure
+          message="Some contract scans failed. Other scans are continuing; verified activity remains available."
+          retry={retry}
+        />
+      )}
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label="Analytics dashboard loading">
+        <MetricCard
+          label="Total USDC distributed"
+          value="—"
+          description="Verified total will appear after synchronization."
+          icon={ArrowUpRight}
+          tone="accent"
+          prominent
+        />
+        <MetricCard
+          label="Highest receiving wallet"
+          value="—"
+          description="Available after activity verification."
+          icon={Wallet}
+          tone="accent"
+          compactValue
+        />
+        <MetricCard
+          label="Average payment"
+          value="—"
+          description="Available after activity verification."
+          icon={BarChart3}
+        />
+        <MetricCard
+          label="Confirmed distributions"
+          value="—"
+          description="Available after activity verification."
+          icon={CheckCircle2}
+          tone="success"
+        />
+        <MetricCard
+          label="Reverted transactions"
+          value="—"
+          description="Available after activity verification."
+          icon={XCircle}
+          tone="danger"
+          compactValue
+        />
+      </div>
+      <section
+        className="rounded-2xl p-4 sm:p-5"
+        style={{ background: 'var(--surface-strong)', border: '1px solid var(--border)' }}
+      >
+        <h2 className="text-sm font-semibold" style={{ color: 'var(--ink)' }}>Verified activity</h2>
+        <p className="mt-1 text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
+          Charts and recent distributions will appear after your activity is verified.
+        </p>
+      </section>
+    </div>
+  )
 }
 
-function ContractScanStatusList({ contracts }: { contracts: OnchainContractScanState[] }) {
-  if (contracts.length === 0) return null
-
+function AnalyticsSyncFailure({
+  message,
+  details,
+  retry,
+}: {
+  message: string
+  details?: string
+  retry: () => void
+}) {
   return (
-    <section
-      role="status"
-      aria-live="polite"
-      className="space-y-2 rounded-2xl p-4"
-      style={{ background: 'var(--surface-muted)', border: '1px solid var(--border)' }}
+    <div
+      role="alert"
+      className="flex flex-col gap-3 rounded-xl p-3 sm:flex-row sm:items-center"
+      style={{ color: 'var(--ink-2)', background: 'var(--danger-surface)', border: '1px solid var(--danger-border)' }}
     >
-      <h2 className="text-xs font-semibold" style={{ color: 'var(--ink)' }}>Contract scan status</h2>
-      <ul className="space-y-2">
-        {contracts.map((contract) => (
-          <li key={contract.contractAddress} className="rounded-xl p-3" style={{ background: 'var(--surface)' }}>
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <code className="break-all text-[11px]" style={{ color: 'var(--muted)' }}>{contract.contractAddress}</code>
-              <span className="text-[11px] font-semibold" style={{ color: contract.status === 'failed' ? 'var(--danger)' : 'var(--ink)' }}>
-                {contract.status === 'pending'
-                  ? 'Pending'
-                  : contract.status === 'scanning'
-                    ? 'In progress'
-                    : contract.status === 'verified'
-                      ? 'Verified'
-                      : 'Failed'}
-              </span>
-            </div>
-            {contract.status === 'scanning' && (
-              <p className="mt-1 text-[11px]" style={{ color: 'var(--muted)' }}>
-                {contractPhaseLabel(contract.progress)}
-              </p>
-            )}
-            {contract.status === 'failed' && contract.error && (
-              <p className="mt-1 break-words text-[11px]" style={{ color: 'var(--danger)' }}>{contract.error}</p>
-            )}
-          </li>
-        ))}
-      </ul>
-    </section>
+      <CircleAlert className="hidden h-4 w-4 flex-shrink-0 sm:block" style={{ color: 'var(--danger)' }} aria-hidden="true" />
+      <div className="min-w-0 flex-1">
+        <p className="text-xs leading-relaxed">{message}</p>
+        {details && (
+          <details className="mt-1.5">
+            <summary className="cursor-pointer text-[11px] font-medium" style={{ color: 'var(--muted)' }}>
+              Technical details
+            </summary>
+            <p className="mt-1 break-words text-[11px]" style={{ color: 'var(--muted)' }}>{details}</p>
+          </details>
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={retry}
+        className="inline-flex min-h-9 flex-shrink-0 items-center justify-center gap-1.5 self-start rounded-xl px-3 text-xs font-semibold sm:self-auto"
+        style={{ color: 'var(--ink)', background: 'var(--surface-strong)', border: '1px solid var(--border-strong)' }}
+      >
+        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+        Retry
+      </button>
+    </div>
   )
 }
 
@@ -1232,34 +1226,12 @@ function AnalyticsError({ message, retry, children }: {
   children?: ReactNode
 }) {
   return (
-    <div className="space-y-4">
-      <div
-        role="alert"
-        className="rounded-2xl p-4 sm:p-5"
-        style={{ background: 'var(--danger-surface)', border: '1px solid var(--danger-border)' }}
-      >
-        <div className="flex items-start gap-3">
-          <CircleAlert className="mt-0.5 h-5 w-5 flex-shrink-0" style={{ color: 'var(--danger)' }} aria-hidden="true" />
-          <div className="min-w-0 flex-1">
-            <h2 className="text-sm font-semibold" style={{ color: 'var(--ink)' }}>On-chain analytics could not be completed</h2>
-            <p className="mt-1 break-words text-xs leading-relaxed" style={{ color: 'var(--ink-2)' }}>{message}</p>
-            <p className="mt-2 text-[11px] leading-relaxed" style={{ color: 'var(--muted)' }}>
-              No partial results are shown as complete. Locally saved history remains unchanged and is not included in blockchain totals.
-            </p>
-          </div>
-          <div className="flex flex-shrink-0 flex-col gap-2 sm:flex-row">
-            <button
-              type="button"
-              onClick={retry}
-              className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition-colors"
-              style={{ color: 'var(--ink)', background: 'var(--surface-strong)', border: '1px solid var(--border-strong)' }}
-            >
-              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              Retry
-            </button>
-          </div>
-        </div>
-      </div>
+    <div className="space-y-3">
+      <AnalyticsSyncFailure
+        message="We couldn't update your activity right now. Please try again to load confirmed activity."
+        details={message}
+        retry={retry}
+      />
       {children}
     </div>
   )
@@ -1276,7 +1248,7 @@ function RecentOnchainDistributions({ records, title = 'Recent confirmed distrib
       <div className="flex items-start justify-between gap-3">
         <div>
           <h2 className="text-sm font-semibold" style={{ color: 'var(--ink)' }}>{title}</h2>
-          <p className="mt-1 text-xs" style={{ color: 'var(--muted)' }}>Latest verified activity, ordered by block timestamp.</p>
+          <p className="mt-1 text-xs" style={{ color: 'var(--muted)' }}>Latest confirmed ArcSplit activity.</p>
         </div>
         <Activity className="h-4 w-4 flex-shrink-0" style={{ color: 'var(--accent-hover)' }} aria-hidden="true" />
       </div>
@@ -1326,19 +1298,19 @@ function RecentOnchainDistributions({ records, title = 'Recent confirmed distrib
   )
 }
 
-function StaleCacheNotice({
-  updateFailed = false,
+function UnverifiedReceiptNotice({
+  receipts,
 }: {
-  updateFailed?: boolean
+  receipts: NonNullable<OnchainScanResult['unverifiedReceipts']>
 }) {
+  if (receipts.length === 0) return null
   return (
-    <section className="rounded-2xl p-4 sm:p-5" style={{ background: 'var(--info-surface)', border: '1px solid var(--info-border)' }}>
-      <h2 className="text-sm font-semibold" style={{ color: 'var(--ink)' }}>Stale cached snapshot · untrusted</h2>
-      <p role="status" className="mt-1 text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
-        Browser storage cannot authenticate cached analytics and its contents may have been modified. Totals, recipient amounts, and charts are hidden until an RPC scan validates the receipts and checkpoint.
-        {' '}{updateFailed
-          ? 'The latest update failed; cached financial values remain hidden.'
-          : 'An RPC update is in progress; cached financial values remain hidden until verification completes.'}
+    <section role="status" className="rounded-xl p-3 text-xs" style={{ color: 'var(--warning)', background: 'var(--warning-surface)' }}>
+      <p className="font-semibold">
+        {receipts.length} saved transaction receipt{receipts.length === 1 ? '' : 's'} could not be verified.
+      </p>
+      <p className="mt-1">
+        Their distributions are excluded from confirmed totals. ArcSplit will check them again during a future update.
       </p>
     </section>
   )
@@ -1390,9 +1362,11 @@ function LocalOnlyHistory({ records, verificationComplete = true }: {
   )
 }
 
-export function AnalyticsScreen() {
+export function AnalyticsScreen({ openedAt }: { openedAt?: number }) {
   const { accountAddress, chainId, history, networkName } = useLibraryData()
   const { state: onchainState, retry, refresh, network } = useOnchainAnalytics(accountAddress, chainId)
+  const shellTimingLoggedAt = useRef<number | undefined>(undefined)
+  const verifiedDataTimingLoggedAt = useRef<number | undefined>(undefined)
   const [range, setRange] = useState<AnalyticsRange>('month')
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
@@ -1406,16 +1380,9 @@ export function AnalyticsScreen() {
     onEndDateChange: setEndDate,
   }
   const walletReady = hasActiveWallet(accountAddress, chainId)
-  const expectedContractCount = network?.analyticsContractAddresses.length ?? 1
-  const verifiedContractCount = onchainState.status === 'partial'
-    ? onchainState.contracts.filter((contract) => contract.status === 'verified').length
-    : expectedContractCount
   const onchainRecords = onchainState.status === 'ready' || onchainState.status === 'partial'
     ? onchainState.records
     : EMPTY_ANALYTICS_RECORDS
-  const cachedSnapshot = onchainState.status === 'loading' || onchainState.status === 'error'
-    ? onchainState.snapshot
-    : undefined
   const displayRecords = onchainRecords
   const deploymentTimestamp = onchainState.status === 'ready' || onchainState.status === 'partial'
     ? onchainState.deploymentTimestamp
@@ -1482,6 +1449,31 @@ export function AnalyticsScreen() {
   )
   const hasRangeEntries = !!analytics && analytics.successfulCount > 0
 
+  useEffect(() => {
+    if (!import.meta.env.DEV || openedAt === undefined || shellTimingLoggedAt.current === openedAt) return
+    shellTimingLoggedAt.current = openedAt
+    console.debug('[ArcSplit analytics timing]', {
+      event: 'dashboard_shell_rendered',
+      durationMs: Math.round((performance.now() - openedAt) * 100) / 100,
+    })
+  }, [openedAt])
+
+  useEffect(() => {
+    if (
+      !import.meta.env.DEV
+      || openedAt === undefined
+      || verifiedDataTimingLoggedAt.current === openedAt
+      || (onchainState.status !== 'ready' && onchainState.status !== 'partial')
+      || onchainState.records.length === 0
+    ) return
+    verifiedDataTimingLoggedAt.current = openedAt
+    console.debug('[ArcSplit analytics timing]', {
+      event: 'verified_data_rendered',
+      durationMs: Math.round((performance.now() - openedAt) * 100) / 100,
+      recordCount: onchainState.records.length,
+    })
+  }, [onchainState, openedAt])
+
   return (
     <ScreenFrame
       title="Payment analytics"
@@ -1498,19 +1490,15 @@ export function AnalyticsScreen() {
       ) : onchainState.status === 'loading' ? (
         <AnalyticsLoading
           progress={onchainState.progress}
-          contracts={onchainState.contracts}
-          networkName={networkName}
-          snapshot={onchainState.snapshot}
-          cacheWarning={onchainState.cacheWarning}
           refresh={refresh}
+          retry={retry}
+          failedContractCount={onchainState.contracts.filter((contract) => contract.status === 'failed').length}
         />
       ) : onchainState.status === 'error' ? (
-        <AnalyticsError message={onchainState.message} retry={retry}>
-          {onchainState.snapshot && (
-            <StaleCacheNotice
-              updateFailed
-            />
-          )}
+        <AnalyticsError
+          message={onchainState.message}
+          retry={retry}
+        >
           <LocalOnlyHistory records={mergedHistory.localOnly} verificationComplete={false} />
         </AnalyticsError>
       ) : onchainState.status !== 'ready' && onchainState.status !== 'partial' ? (
@@ -1521,37 +1509,40 @@ export function AnalyticsScreen() {
         />
       ) : (
         <>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs" style={{ color: 'var(--muted)' }}>
-              Verified through block {onchainState.scannedThroughBlock.toString()}
-              {onchainState.status === 'partial'
-                ? ` across ${verifiedContractCount} of ${expectedContractCount} contracts`
-                : ` across ${expectedContractCount} contract${expectedContractCount === 1 ? '' : 's'}`}
-            </p>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={refresh}
-                className="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold"
-                style={{ color: 'var(--ink)', background: 'var(--surface-strong)', border: '1px solid var(--border-strong)' }}
-              >
-                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                Refresh
-              </button>
-            </div>
-          </div>
+          <AnalyticsSyncControls
+            isSyncing={onchainState.status === 'partial' && onchainState.isScanning}
+            progress={onchainState.status === 'partial' ? onchainState.progress : undefined}
+            refresh={refresh}
+          />
           {onchainState.status === 'partial' && (
             <>
-              <p role="alert" className="rounded-xl p-3 text-xs" style={{ color: 'var(--warning)', background: 'var(--warning-surface)' }}>
-                Partial verified results: {onchainState.warning}
-              </p>
-              <ContractScanStatusList contracts={onchainState.contracts} />
+              {onchainState.contracts.some((contract) => contract.status === 'failed') ? (
+                <AnalyticsSyncFailure
+                  message={onchainState.isScanning
+                    ? 'Some contract scans failed. Verified activity from other contracts remains visible while scanning continues.'
+                    : 'Some contract data could not be updated. Verified activity from successful contracts remains available.'}
+                  retry={retry}
+                />
+              ) : onchainState.isScanning && !onchainState.syncError ? (
+                <p className="text-xs" style={{ color: 'var(--muted)' }}>
+                  Showing confirmed activity while the rest updates.
+                </p>
+              ) : onchainState.syncError ? (
+                <AnalyticsSyncFailure
+                  message="We couldn't update your activity right now. Showing your last verified data."
+                  retry={retry}
+                />
+              ) : null}
+              {onchainState.unverifiedReceipts && (
+                <UnverifiedReceiptNotice receipts={onchainState.unverifiedReceipts} />
+              )}
             </>
           )}
           {onchainState.status === 'ready' && onchainState.cacheWarning && (
-            <p role="status" className="rounded-xl p-3 text-xs" style={{ color: 'var(--muted)', background: 'var(--surface-muted)' }}>
-              {onchainState.cacheWarning}
-            </p>
+            <details className="text-[11px]" style={{ color: 'var(--muted)' }}>
+              <summary className="cursor-pointer">Data availability details</summary>
+              <p className="mt-1 break-words">{onchainState.cacheWarning}</p>
+            </details>
           )}
           <AnalyticsRangeControls {...rangeControls} />
 
@@ -1630,9 +1621,9 @@ export function AnalyticsScreen() {
                 <div className="flex items-start gap-3">
                   <ShieldCheck className="mt-0.5 h-4 w-4 flex-shrink-0" style={{ color: 'var(--accent-hover)' }} aria-hidden="true" />
                   <div>
-                    <p className="text-xs font-semibold" style={{ color: 'var(--ink)' }}>Complete on-chain scan</p>
+                    <p className="text-xs font-semibold" style={{ color: 'var(--ink)' }}>Verified on-chain activity</p>
                     <p className="mt-1 max-w-3xl text-[11px] leading-relaxed" style={{ color: 'var(--muted)' }}>
-                      Source: Distributed and RecipientPayout logs from configured {network?.name} contract histories; every transaction receipt and payout total was verified. Chart dates use block timestamps. Coverage: block {onchainState.deploymentBlock.toString()} through {onchainState.scannedThroughBlock.toString()} across all configured contracts. Reverted calls do not emit persistent events and cannot be recovered by this scan.
+                      Every transaction receipt and payout total shown here has been verified on {network?.name ?? 'the Arc network'}.
                     </p>
                   </div>
                 </div>

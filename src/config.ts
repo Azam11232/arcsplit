@@ -44,7 +44,9 @@ export const config = createConfig({
   chains: getSupportedArcChains(),
   connectors: [injected()],
   transports: {
-    [arcMainnet.id]: http('https://rpc.mainnet.arc.io'),
+    [arcMainnet.id]: http('https://rpc.mainnet.arc.io', {
+      batch: { batchSize: 4, wait: 10 },
+    }),
     [arcTestnet.id]: http(),
   },
 })
