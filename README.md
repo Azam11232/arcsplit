@@ -18,21 +18,19 @@ ArcSplit lets users split a USDC payment across multiple wallet addresses. Users
 - **Payment analytics** — view wallet- and network-scoped totals, recipients, averages, and weekly/monthly charts from receipt-verified on-chain distributions.
 - **Contract tests** — includes unit, fuzz, and invariant tests.
 
-Analytics scan the configured ArcSplit contract's `Distributed` and `RecipientPayout` events from its
-deployment block through the current chain head. Each event is matched by log index to a successful
-transaction receipt, and the receipt's block hash is checked against the canonical block. Its payout count
-and sum must reconcile with the distribution event; multiple distributions in one transaction remain
-separate records. Chart dates use verified block timestamps. Log scans use 10,000-block pages and split
-further when an RPC rejects a range; historical analytics require RPC support for historical contract-code
-and event-log queries. An incomplete scan is reported as an error, never as complete analytics.
+Mainnet Analytics uses Zerion's wallet transaction history to discover candidate transactions, paginating
+until the saved transaction checkpoint is reached. The Zerion API key is read only by the Vercel serverless
+endpoint from the server-side `ZERION_API_KEY` environment variable; it must never use a `VITE_` prefix.
+Zerion results are discovery hints only. The browser verifies each candidate against the official Arc RPC:
+the successful receipt must match the connected wallet and ArcSplit contract, its block hash must be
+canonical, the `Distributed` payer must match, and its `RecipientPayout` count and total must reconcile.
+Verified timestamps come from Arc block data. Only receipt-verified records contribute to Analytics.
 
-For faster repeat visits, a complete receipt-verified snapshot and its block/hash checkpoint are stored in
-browser storage under a key scoped to chain, contract, and connected payer. The saved checkpoint is checked
-against the current canonical chain before use; a normal Refresh scans only the blocks after it. Full rescan
-starts again at the deployment block. A checkpoint is replaced only after all event, receipt, timestamp, and
-final canonical-head checks succeed, so an interrupted scan cannot be presented or persisted as complete.
-Invalid or reorganized checkpoints trigger a full scan, and the interface identifies cached results while an
-incremental refresh is in progress.
+Verified records and the transaction-discovery checkpoint are cached per wallet, chain, and contract. A
+normal Mainnet refresh discovers transactions newer than that checkpoint instead of scanning historical
+blocks. Existing v3 verified records remain eligible after receipt revalidation. Arc Testnet retains its
+historical `eth_getLogs` scan and adaptive block-range handling. An incomplete discovery or verification
+operation is reported as an error and does not replace the successful cache checkpoint.
 
 Browser history is preserved and deduplicated against verified on-chain transactions by transaction hash.
 Unmatched local records remain visible separately and are excluded from on-chain totals. Reverted calls do
@@ -130,6 +128,9 @@ Testnet contract address.
 
 
 Never commit private keys, API secrets, or your actual `.env` file.
+
+For Mainnet Analytics in production, configure `ZERION_API_KEY` as a server-side Vercel environment
+variable. It is not a frontend setting and must not be added to browser storage or a `VITE_` variable.
 
 #### Prepared Mainnet deployment
 
