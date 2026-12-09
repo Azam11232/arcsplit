@@ -12,6 +12,7 @@
     "fetch:abi": "bun run ./scripts/fetch-abi.ts",
     "lint": "oxlint --type-aware src scripts --fix; s=$?; oxlint --fix .; exit $((s>0?s:$?))",
     "typecheck": "tsc --noEmit -p tsconfig.app.json",
+    "typecheck:api": "tsc --noEmit -p tsconfig.api.json",
     "typecheck:scripts": "tsc --noEmit -p tsconfig.scripts.json",
     "check": "bash scripts/check.sh",
     "contracts:build": "forge build",

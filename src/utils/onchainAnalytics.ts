@@ -10,8 +10,13 @@ import {
 } from 'viem'
 import type { Address, Hash, Hex, PublicClient } from 'viem'
 import { ARC_MAINNET_CHAIN_ID, getArcNetwork } from './arcsplit'
+import { ARCSPLIT_MAINNET_ANALYTICS_ADDRESS } from './arcsplitMainnetAddress'
 import type { SplitHistoryEntry } from './splitStorage'
 import { redactTelemetryText } from './telemetrySecurity'
+import {
+  createZerionRequestScheduler,
+  ZerionRateLimitError,
+} from './zerionRequestScheduler'
 
 const distributedEvent = parseAbiItem(
   'event Distributed(address indexed payer, uint256 totalAmount, uint256 recipientCount)',
@@ -22,11 +27,12 @@ const recipientPayoutEvent = parseAbiItem(
 const distributedTopic = toEventSelector(distributedEvent)
 const recipientPayoutTopic = toEventSelector(recipientPayoutEvent)
 
-const INITIAL_LOG_BLOCK_RANGE = 10_000n
-const MAX_LOG_BLOCK_RANGE = 10_000n
+const INITIAL_LOG_BLOCK_RANGE = 500n
+const MAX_LOG_BLOCK_RANGE = 1_000n
 const RECEIPT_CONCURRENCY = 4
 const RPC_MAX_CONCURRENT_REQUESTS = 1
-const RPC_MIN_REQUEST_INTERVAL_MS = 300
+const RPC_MIN_REQUEST_INTERVAL_MS = 2_000
+const RPC_QUEUED_REQUEST_INTERVAL_MS = 750
 const RPC_TIMEOUT_MS = 12_000
 const RPC_RETRY_BASE_DELAY_MS = 250
 const RPC_RETRY_MAX_DELAY_MS = 8_000
@@ -71,6 +77,7 @@ type ReceiptLog = {
 type ReceiptForVerification = {
   blockNumber: bigint
   blockHash: Hash
+  from?: Address
   logs: readonly ReceiptLog[]
   status: 'success' | 'reverted'
   to: Address | null
@@ -106,6 +113,8 @@ export interface OnchainScanProgress {
 
 export interface OnchainScanResult {
   records: OnchainDistributionRecord[]
+  discoveryCheckpoint?: Hash
+  discoveryComplete?: boolean
   unverifiedReceipts?: Array<{
     txHash: Hash
     blockNumber: bigint
@@ -142,7 +151,9 @@ interface WalletScanCache {
   deploymentBlock: bigint
   deploymentTimestamp?: number
   scannedThroughBlock: bigint
-  scannedThroughHash: Hash
+  scannedThroughHash?: Hash
+  discoveryCheckpoint?: Hash
+  discoveryComplete?: boolean
   adaptiveBlockRange: bigint
   records: OnchainDistributionRecord[]
   pendingRecords: OnchainDistributionRecord[]
@@ -513,9 +524,27 @@ export function readOnchainScanCache(
       || normalizedAddress(envelope.payer) !== normalizedAddress(options.payer)
       || !isDecimal(envelope.deploymentBlock)
       || !isDecimal(envelope.scannedThroughBlock)
-      || !isHash(envelope.scannedThroughHash)
       || !Array.isArray(envelope.records)
     ) throw new Error('Invalid or incomplete cache checkpoint.')
+
+    const isMainnetCache = options.chainId === ARC_MAINNET_CHAIN_ID
+    const hasDiscoveryCheckpoint = Object.prototype.hasOwnProperty.call(
+      envelope,
+      'discoveryCheckpoint',
+    )
+    const discoveryCheckpointValid = !hasDiscoveryCheckpoint || isHash(envelope.discoveryCheckpoint)
+    const discoveryComplete = isMainnetCache
+      && envelope.discoveryComplete === true
+      && discoveryCheckpointValid
+    const discoveryCheckpoint = isHash(envelope.discoveryCheckpoint)
+      ? envelope.discoveryCheckpoint
+      : undefined
+    const scannedThroughHash = isHash(envelope.scannedThroughHash)
+      ? envelope.scannedThroughHash
+      : undefined
+    if (!scannedThroughHash && !isMainnetCache) {
+      throw new Error('Invalid or incomplete cache checkpoint.')
+    }
 
     const deploymentBlock = BigInt(envelope.deploymentBlock)
     const scannedThroughBlock = BigInt(envelope.scannedThroughBlock)
@@ -566,16 +595,20 @@ export function readOnchainScanCache(
             })),
           }),
         adaptiveBlockRange,
+        ...(discoveryCheckpoint === undefined ? {} : { discoveryCheckpoint }),
+        ...(discoveryComplete ? { discoveryComplete: true } : {}),
         coverage: {
           deploymentBlock,
           ...(validDeploymentTimestamp === undefined ? {} : { deploymentTimestamp: validDeploymentTimestamp }),
           scannedThroughBlock,
-          scannedThroughHash: envelope.scannedThroughHash,
+          ...(scannedThroughHash === undefined ? {} : { scannedThroughHash }),
         },
       },
       receiptRetryStates,
       ...(deploymentTimestamp !== undefined && validDeploymentTimestamp === undefined
         ? { warning: 'The cached contract start date was invalid and will be re-derived during scanning.' }
+        : !discoveryCheckpointValid
+          ? { warning: 'The cached Zerion checkpoint was invalid; Mainnet history will be rediscovered.' }
         : {}),
     }
   } catch {
@@ -615,6 +648,10 @@ export function readLiveOnchainScanCache(
           pendingReceipts: cached.pendingReceipts,
         }),
       adaptiveBlockRange: cached.adaptiveBlockRange,
+      ...(cached.discoveryCheckpoint === undefined
+        ? {}
+        : { discoveryCheckpoint: cached.discoveryCheckpoint }),
+      ...(cached.discoveryComplete ? { discoveryComplete: true } : {}),
       coverage: {
         deploymentBlock: cached.deploymentBlock,
         ...(cached.deploymentTimestamp === undefined
@@ -635,7 +672,11 @@ function persistOnchainScanCache(
   const storage = browserStorage()
   if (!storage) return 'Browser storage is unavailable; this scan will not persist between visits.'
   const { deploymentBlock, scannedThroughBlock, scannedThroughHash } = snapshot.coverage
-  if (!scannedThroughHash) return 'The scan checkpoint has no verified block hash and was not cached.'
+  const discoveryComplete = options.chainId === ARC_MAINNET_CHAIN_ID
+    && snapshot.discoveryComplete === true
+  if (!scannedThroughHash && !discoveryComplete) {
+    return 'The scan checkpoint has no verified block hash and was not cached.'
+  }
 
   try {
     storage.setItem(cacheKey(options), JSON.stringify({
@@ -649,7 +690,15 @@ function persistOnchainScanCache(
         ? {}
         : { deploymentTimestamp: snapshot.coverage.deploymentTimestamp }),
       scannedThroughBlock: scannedThroughBlock.toString(),
-      scannedThroughHash,
+      ...(scannedThroughHash === undefined ? {} : { scannedThroughHash }),
+      ...(discoveryComplete
+        ? {
+          discoveryComplete: true,
+          ...(snapshot.discoveryCheckpoint === undefined
+            ? {}
+            : { discoveryCheckpoint: snapshot.discoveryCheckpoint }),
+        }
+        : {}),
       adaptiveBlockRange: (snapshot.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE).toString(),
       records: snapshot.records.map((record) => ({
         ...record,
@@ -950,7 +999,7 @@ async function waitForRpcRequestStart(
   }
   const startedAt = Date.now()
   if (logThrottle) logThrottle.nextRequestAt = startedAt + RPC_MIN_REQUEST_INTERVAL_MS
-  nextRpcRequestAt = startedAt + RPC_MIN_REQUEST_INTERVAL_MS
+  nextRpcRequestAt = startedAt + RPC_QUEUED_REQUEST_INTERVAL_MS
 }
 
 function rpcErrorStatus(error: unknown): number | undefined {
@@ -1042,9 +1091,8 @@ function isRateLimitError(error: unknown): boolean {
 }
 
 function isRangeLimitError(error: unknown): boolean {
-  if (isRateLimitError(error)) return false
   const message = errorText(error).toLowerCase()
-  return [
+  const explicitRangeLimit = [
     'request exceeds defined limit',
     'exceeds the defined limit',
     'block range',
@@ -1055,8 +1103,10 @@ function isRangeLimitError(error: unknown): boolean {
     'response size',
     'max results',
     'maximum block',
-    'limit exceeded',
   ].some((phrase) => message.includes(phrase))
+  return explicitRangeLimit || (
+    !isRateLimitError(error) && message.includes('limit exceeded')
+  )
 }
 
 function isTransientRpcError(error: unknown): boolean {
@@ -1180,7 +1230,13 @@ async function requestWithRetry<T>(
       } catch (error) {
         lastError = error
         if (diagnostics) logRpcDiagnostic(diagnostics, attempt, Date.now() - startedAt, error, true)
+        const rangeLimited = isRangeLimitError(error)
         const rateLimited = isRateLimitError(error)
+        const singleBlockLogRequest = diagnostics?.method === 'eth_getLogs'
+          && diagnostics.fromBlock !== undefined
+          && diagnostics.fromBlock === diagnostics.toBlock
+        if (rangeLimited && !(singleBlockLogRequest && rateLimited)) throw error
+
         if (rateLimited && logThrottle) logThrottle.consecutiveRateLimits += 1
         const retryDelay = retryDelayMilliseconds(
           error,
@@ -1197,7 +1253,7 @@ async function requestWithRetry<T>(
             rpcCooldownUntil = Math.max(rpcCooldownUntil, Date.now() + cooldown)
           }
         }
-        if (attempt === RPC_MAX_ATTEMPTS || isRangeLimitError(error) || !isTransientRpcError(error)) {
+        if (attempt === RPC_MAX_ATTEMPTS || !isTransientRpcError(error)) {
           if (rateLimited) {
             throw new RpcRateLimitError(
               errorText(error),
@@ -1335,6 +1391,20 @@ export function verifyDistributionReceipt(
     || receipt.blockHash.toLowerCase() !== block.hash.toLowerCase()
   ) {
     throw new Error(`The receipt for ${eventLog.transactionHash} did not match its canonical ArcSplit block.`)
+  }
+  const isActiveMainnet = network.chainId === ARC_MAINNET_CHAIN_ID
+    && normalizedAddress(network.contractAddress)
+      === normalizedAddress(ARCSPLIT_MAINNET_ANALYTICS_ADDRESS)
+  if (
+    isActiveMainnet
+    && (
+      !receipt.from
+      || receipt.from.toLowerCase() !== expectedPayer.toLowerCase()
+      || !receipt.to
+      || receipt.to.toLowerCase() !== network.contractAddress.toLowerCase()
+    )
+  ) {
+    throw new Error(`The transaction for ${eventLog.transactionHash} did not match the connected wallet and ArcSplit contract.`)
   }
   const receiptDistributedLogs = receipt.logs.filter(
     (log) =>
@@ -1518,6 +1588,7 @@ function receiptForVerification(
   return {
     blockNumber: receipt.blockNumber,
     blockHash: receipt.blockHash,
+    from: receipt.from,
     logs: receipt.logs.map((log) => ({
       address: log.address,
       data: log.data,
@@ -1861,6 +1932,377 @@ async function mapInBatches<T, R>(
   return results
 }
 
+interface MainnetDiscoveryPage {
+  transactionHashes: string[]
+  checkpoint: string | null
+  nextCursor: string | null
+}
+
+const zerionRequestScheduler = createZerionRequestScheduler<MainnetDiscoveryPage>()
+const ZERION_MAX_PAGES_PER_SCAN = 10_000
+const TRANSACTION_HASH_PATTERN = /^0x[0-9a-f]{64}$/i
+
+function logCursorValidationFailure(stage: string, cursor: unknown): void {
+  if (!import.meta.env.DEV) return
+
+  console.warn('[ArcSplit analytics] cursor validation failed', {
+    stage,
+    cursorLength: typeof cursor === 'string' ? cursor.length : null,
+  })
+}
+
+function isValidDiscoveryCursor(cursor: unknown): cursor is string | null {
+  return cursor === null || (typeof cursor === 'string' && cursor.length > 0)
+}
+
+async function fetchMainnetDiscoveryPage(
+  payer: Address,
+  checkpoint: Hash | undefined,
+  cursor: string | undefined,
+): Promise<MainnetDiscoveryPage> {
+  const query = new URLSearchParams({
+    address: payer,
+    contract: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+  })
+  if (checkpoint) query.set('checkpoint', checkpoint)
+  if (cursor) query.set('cursor', cursor)
+
+  const requestUrl = `/api/zerion-transactions?${query.toString()}`
+  return zerionRequestScheduler.schedule(requestUrl, async () => {
+    let response: Response
+    try {
+      response = await fetch(requestUrl, {
+        headers: { Accept: 'application/json' },
+      })
+    } catch {
+      throw new Error('Zerion transaction discovery could not be reached.')
+    }
+    if (response.status === 429) {
+      throw new ZerionRateLimitError(
+        response.headers.get('Retry-After'),
+        response.headers.get('RateLimit-Org-Second-Reset'),
+      )
+    }
+    if (!response.ok) {
+      throw new Error(`Zerion transaction discovery failed with status ${response.status}.`)
+    }
+
+    let payload: unknown
+    try {
+      payload = await response.json()
+    } catch {
+      throw new Error('Zerion transaction discovery returned an invalid response.')
+    }
+    if (!payload || typeof payload !== 'object') {
+      throw new Error('Zerion transaction discovery returned an invalid response.')
+    }
+    const page = payload as Record<string, unknown>
+    const nextCursor = page.nextCursor
+    if (!isValidDiscoveryCursor(nextCursor)) {
+      logCursorValidationFailure('api-response-nextCursor', nextCursor)
+      throw new Error('Zerion transaction discovery returned an invalid page.')
+    }
+    if (
+      !Array.isArray(page.transactionHashes)
+      || !page.transactionHashes.every((hash) =>
+        typeof hash === 'string' && TRANSACTION_HASH_PATTERN.test(hash))
+      || (page.checkpoint !== null
+        && (typeof page.checkpoint !== 'string' || !TRANSACTION_HASH_PATTERN.test(page.checkpoint)))
+    ) {
+      throw new Error('Zerion transaction discovery returned an invalid page.')
+    }
+
+    return {
+      transactionHashes: page.transactionHashes,
+      checkpoint: page.checkpoint,
+      nextCursor,
+    }
+  })
+}
+
+async function discoverMainnetTransactions(
+  payer: Address,
+  previous: WalletScanCache | undefined,
+): Promise<{ transactionHashes: Hash[]; checkpoint?: Hash }> {
+  const discovered = new Set<string>()
+  const seenCursors = new Set<string>()
+  const priorCheckpoint = previous?.discoveryComplete
+    ? previous.discoveryCheckpoint
+    : undefined
+  let cursor: string | undefined
+  let checkpoint = priorCheckpoint
+  let pageCount = 0
+
+  while (pageCount < ZERION_MAX_PAGES_PER_SCAN) {
+    const page = await fetchMainnetDiscoveryPage(payer, priorCheckpoint, cursor)
+    pageCount += 1
+    if (pageCount === 1 && page.checkpoint) checkpoint = page.checkpoint as Hash
+    for (const hash of page.transactionHashes) discovered.add(hash.toLowerCase())
+
+    if (!page.nextCursor) break
+    if (seenCursors.has(page.nextCursor)) {
+      logCursorValidationFailure('pagination-repeat', page.nextCursor)
+      throw new Error('Zerion transaction discovery repeated a page cursor.')
+    }
+    seenCursors.add(page.nextCursor)
+    cursor = page.nextCursor
+  }
+
+  if (cursor && pageCount >= ZERION_MAX_PAGES_PER_SCAN) {
+    throw new Error('Zerion transaction history exceeds the supported pagination limit.')
+  }
+  return {
+    transactionHashes: [...discovered] as Hash[],
+    ...(checkpoint === undefined ? {} : { checkpoint }),
+  }
+}
+
+function isWalletDistributionLog(log: ReceiptLog, contractAddress: Address): boolean {
+  return normalizedAddress(log.address) === normalizedAddress(contractAddress)
+    && log.topics[0]?.toLowerCase() === distributedTopic.toLowerCase()
+}
+
+async function verifyMainnetTransaction(
+  client: PublicClient,
+  hash: Hash,
+  options: OnchainScanOptions,
+  receiptRequests: ReceiptRequestCache,
+  blockRequests: BlockRequestCache,
+): Promise<OnchainDistributionRecord[]> {
+  const rawReceipt = await cachedReceiptRequest(
+    receiptRequests,
+    client,
+    hash,
+    options.contractAddress,
+  )
+  const receipt = receiptForVerification(rawReceipt)
+  if (receipt.transactionHash.toLowerCase() !== hash.toLowerCase()) {
+    throw new Error(`The receipt returned for ${hash} belonged to a different transaction.`)
+  }
+  if (receipt.status !== 'success') return []
+  if (!receipt.from) throw new Error(`The receipt for ${hash} is missing its sender.`)
+  if (
+    receipt.from.toLowerCase() !== options.payer.toLowerCase()
+    || !receipt.to
+    || receipt.to.toLowerCase() !== options.contractAddress.toLowerCase()
+  ) return []
+
+  const block = await cachedBlockRequest(
+    blockRequests,
+    client,
+    receipt.blockNumber,
+    options.contractAddress,
+    'Reading an Arc transaction block',
+  )
+  if (block.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) {
+    throw new Error(`The receipt for ${hash} did not match its canonical Arc block.`)
+  }
+
+  const records: OnchainDistributionRecord[] = []
+  for (const log of receipt.logs) {
+    if (!isWalletDistributionLog(log, options.contractAddress)) continue
+    const [signature, ...indexedTopics] = log.topics
+    if (!signature) throw new Error(`The receipt for ${hash} contains an invalid Distributed event.`)
+    const eventLog: EventLog = {
+      address: log.address,
+      blockNumber: receipt.blockNumber,
+      blockHash: receipt.blockHash,
+      logIndex: log.logIndex,
+      transactionHash: receipt.transactionHash,
+      data: log.data,
+      topics: [signature, ...indexedTopics],
+    }
+    const distributed = decodeEventLog({
+      abi: [distributedEvent],
+      data: eventLog.data,
+      topics: eventLog.topics,
+      strict: true,
+    })
+    if (normalizedAddress(distributed.args.payer) !== normalizedAddress(options.payer)) continue
+    records.push(verifyDistributionReceipt(
+      eventLog,
+      receipt,
+      block,
+      options.payer,
+      options,
+    ))
+  }
+  return records
+}
+
+async function performMainnetDiscoveryScan(
+  client: PublicClient,
+  options: OnchainScanOptions,
+): Promise<OnchainScanResult> {
+  const { contractAddress, payer, forceRescan, onProgress } = options
+  if (
+    normalizedAddress(contractAddress)
+    !== normalizedAddress(ARCSPLIT_MAINNET_ANALYTICS_ADDRESS)
+  ) {
+    throw new Error('Mainnet Analytics is configured for an unsupported ArcSplit contract.')
+  }
+
+  const key = cacheKey(options)
+  const memoryCache = forceRescan ? undefined : scanCaches.get(key)
+  const cacheRead = readOnchainScanCache(options)
+  const persistedSnapshot = forceRescan ? undefined : cacheRead.snapshot
+  const receiptRetryStates = forceRescan
+    ? new Map<string, ReceiptRetryState>()
+    : new Map(memoryCache?.receiptRetryStates ?? cacheRead.receiptRetryStates ?? [])
+  const previous = memoryCache ?? (persistedSnapshot
+    ? {
+      deploymentBlock: persistedSnapshot.coverage.deploymentBlock,
+      ...(persistedSnapshot.coverage.deploymentTimestamp === undefined
+        ? {}
+        : { deploymentTimestamp: persistedSnapshot.coverage.deploymentTimestamp }),
+      scannedThroughBlock: persistedSnapshot.coverage.scannedThroughBlock,
+      ...(persistedSnapshot.coverage.scannedThroughHash === undefined
+        ? {}
+        : { scannedThroughHash: persistedSnapshot.coverage.scannedThroughHash }),
+      ...(persistedSnapshot.discoveryCheckpoint === undefined
+        ? {}
+        : { discoveryCheckpoint: persistedSnapshot.discoveryCheckpoint }),
+      discoveryComplete: persistedSnapshot.discoveryComplete === true,
+      adaptiveBlockRange: persistedSnapshot.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE,
+      records: persistedSnapshot.records,
+      pendingRecords: [],
+      pendingReceipts: persistedSnapshot.pendingReceipts ?? [],
+      receiptRetryStates,
+    }
+    : undefined)
+  let verifiedRecords = memoryCache?.records ?? []
+  let pendingRecords = memoryCache?.pendingRecords ?? []
+  let pendingReceipts = previous?.pendingReceipts ?? []
+  const unverifiedReceipts: NonNullable<OnchainScanResult['unverifiedReceipts']> = []
+
+  onProgress?.({
+    phase: previous ? 'revalidating' : 'discovering',
+    blocksScanned: 0n,
+    totalBlocks: 0n,
+    receiptsChecked: 0,
+    totalReceipts: 0,
+  })
+
+  if (previous && !memoryCache) {
+    const revalidated = await revalidateCachedRecords(
+      client,
+      previous.records,
+      options,
+      receiptRetryStates,
+      onProgress,
+    )
+    verifiedRecords = revalidated.records
+    pendingRecords = revalidated.pendingRecords
+    unverifiedReceipts.push(...revalidated.unverifiedReceipts)
+  }
+
+  if (previous && pendingReceipts.length > 0) {
+    const retried = await revalidatePendingReceipts(
+      client,
+      pendingReceipts,
+      options,
+      receiptRetryStates,
+      onProgress,
+    )
+    verifiedRecords = [...verifiedRecords, ...retried.records]
+    pendingReceipts = retried.pendingReceipts
+    unverifiedReceipts.push(...retried.unverifiedReceipts)
+  }
+
+  const recordsById = new Map(verifiedRecords.map((record) => [record.id, record]))
+  const knownTransactionHashes = new Set(verifiedRecords.map((record) => record.txHash.toLowerCase()))
+  const discovery = await discoverMainnetTransactions(payer, previous)
+  const candidateHashes = discovery.transactionHashes.filter((hash) =>
+    !knownTransactionHashes.has(hash.toLowerCase()),
+  )
+  const receiptRequests: ReceiptRequestCache = new Map()
+  const blockRequests: BlockRequestCache = new Map()
+  let receiptsChecked = 0
+
+  onProgress?.({
+    phase: 'verifying',
+    blocksScanned: 0n,
+    totalBlocks: 0n,
+    receiptsChecked,
+    totalReceipts: candidateHashes.length,
+  })
+  for (const hash of candidateHashes) {
+    const records = await verifyMainnetTransaction(
+      client,
+      hash,
+      options,
+      receiptRequests,
+      blockRequests,
+    )
+    for (const record of records) recordsById.set(record.id, record)
+    receiptsChecked += 1
+    onProgress?.({
+      phase: 'verifying',
+      blocksScanned: 0n,
+      totalBlocks: 0n,
+      receiptsChecked,
+      totalReceipts: candidateHashes.length,
+    })
+  }
+
+  const records = [...recordsById.values()].sort((first, second) =>
+    first.blockNumber < second.blockNumber
+      ? -1
+      : first.blockNumber > second.blockNumber
+        ? 1
+        : first.logIndex - second.logIndex,
+  )
+  const cachedRecords = [...records, ...pendingRecords]
+  const highestCachedRecord = cachedRecords.reduce<OnchainDistributionRecord | undefined>(
+    (highest, record) => !highest || record.blockNumber > highest.blockNumber ? record : highest,
+    undefined,
+  )
+  const deploymentBlock = previous?.deploymentBlock ?? 0n
+  const scannedThroughBlock = highestCachedRecord
+    && highestCachedRecord.blockNumber > deploymentBlock
+    ? highestCachedRecord.blockNumber
+    : deploymentBlock
+  const snapshot: OnchainScanResult = {
+    records,
+    discoveryComplete: true,
+    ...(discovery.checkpoint === undefined ? {} : { discoveryCheckpoint: discovery.checkpoint }),
+    ...(unverifiedReceipts.length === 0 ? {} : { unverifiedReceipts }),
+    ...(pendingReceipts.length === 0 ? {} : { pendingReceipts }),
+    adaptiveBlockRange: previous?.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE,
+    coverage: {
+      deploymentBlock,
+      scannedThroughBlock,
+      ...(highestCachedRecord && highestCachedRecord.blockNumber === scannedThroughBlock
+        ? { scannedThroughHash: highestCachedRecord.blockHash }
+        : {}),
+    },
+  }
+
+  const cacheSnapshot: OnchainScanResult = {
+    ...snapshot,
+    records: cachedRecords,
+  }
+  const persistWarning = persistOnchainScanCache(options, cacheSnapshot, receiptRetryStates)
+  scanCaches.set(key, {
+    deploymentBlock,
+    scannedThroughBlock,
+    ...(snapshot.coverage.scannedThroughHash === undefined
+      ? {}
+      : { scannedThroughHash: snapshot.coverage.scannedThroughHash }),
+    ...(snapshot.discoveryCheckpoint === undefined
+      ? {}
+      : { discoveryCheckpoint: snapshot.discoveryCheckpoint }),
+    discoveryComplete: true,
+    adaptiveBlockRange: snapshot.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE,
+    records,
+    pendingRecords,
+    pendingReceipts,
+    receiptRetryStates: new Map(receiptRetryStates),
+  })
+  const cacheWarning = [cacheRead.warning, persistWarning].filter(Boolean).join(' ') || undefined
+  return cacheWarning ? { ...snapshot, cacheWarning } : snapshot
+}
+
 async function performOnchainScan(
   client: PublicClient,
   options: OnchainScanOptions,
@@ -1868,6 +2310,13 @@ async function performOnchainScan(
   const { chainId, contractAddress, networkName, payer, forceRescan, onProgress } = options
   if (!isAddress(contractAddress) || !isAddress(payer)) {
     throw new Error('A valid ArcSplit contract and payer address are required for analytics.')
+  }
+  if (
+    chainId === ARC_MAINNET_CHAIN_ID
+    && normalizedAddress(contractAddress)
+      === normalizedAddress(ARCSPLIT_MAINNET_ANALYTICS_ADDRESS)
+  ) {
+    return performMainnetDiscoveryScan(client, options)
   }
 
   const logsClient = analyticsLogClient(client)
@@ -1955,7 +2404,10 @@ async function performOnchainScan(
         )
       }
     }
-    if (checkpointHash?.toLowerCase() !== previous.scannedThroughHash.toLowerCase()) {
+    if (
+      !previous.scannedThroughHash
+      || checkpointHash?.toLowerCase() !== previous.scannedThroughHash.toLowerCase()
+    ) {
       previous = undefined
       pendingRecords = []
       pendingReceipts = []

@@ -10,6 +10,7 @@ import {
 } from 'viem'
 import type { Address, Hash, Hex, PublicClient } from 'viem'
 import { ARCSPLIT_MAINNET_LEGACY_ADDRESS, getArcNetwork } from './arcsplit'
+import { ARCSPLIT_MAINNET_ANALYTICS_ADDRESS } from './arcsplitMainnetAddress'
 import { calculateSplitAnalytics } from './analytics'
 import {
   mergeOnchainAndLocalHistory,
@@ -34,6 +35,8 @@ const contract = '0x3333333333333333333333333333333333333333' as Address
 const txHash = `0x${'a'.repeat(64)}` as Hash
 const blockHash = `0x${'c'.repeat(64)}` as Hash
 const timestamp = 1_760_000_000n
+
+vi.setConfig({ testTimeout: 30_000 })
 
 function createMemoryStorage(): Storage {
   const values = new Map<string, string>()
@@ -108,14 +111,20 @@ function fixtureEvent(address = contract, hash = txHash, blockNumber = 13n) {
 
 function fixtureReceipt(
   event = fixtureEvent(),
-  options: { status?: 'success' | 'reverted'; recipientTotal?: bigint } = {},
+  options: {
+    status?: 'success' | 'reverted'
+    recipientTotal?: bigint
+    from?: Address
+    to?: Address
+  } = {},
 ) {
   return {
     transactionHash: event.transactionHash!,
     blockNumber: event.blockNumber!,
     blockHash: event.blockHash!,
     status: options.status ?? 'success',
-    to: event.address,
+    from: options.from ?? payer,
+    to: options.to ?? event.address,
     logs: [
       encodedPayoutLog(event.address, event.transactionHash!, event.blockNumber!, alice, 1_000_000n, 1),
       encodedPayoutLog(event.address, event.transactionHash!, event.blockNumber!, bob, options.recipientTotal ?? 500_000n, 2),
@@ -128,18 +137,22 @@ function persistAnalyticsCache(
   storage: Storage,
   address: Address,
   records: Array<ReturnType<typeof verifyDistributionReceipt>>,
+  payerAddress: Address = payer,
 ) {
-  storage.setItem(`arcsplit:onchain-analytics:v3:5042:${address}:${payer}`, JSON.stringify({
+  storage.setItem(
+    `arcsplit:onchain-analytics:v3:5042:${address.toLowerCase()}:${payerAddress.toLowerCase()}`,
+    JSON.stringify({
     version: 3,
     complete: true,
     chainId: 5042,
     contractAddress: address,
-    payer,
+    payer: payerAddress,
     deploymentBlock: '10',
     scannedThroughBlock: '20',
     scannedThroughHash: blockHash,
     records: records.map((record) => ({ ...record, blockNumber: record.blockNumber.toString() })),
-  }))
+    }),
+  )
 }
 
 describe('on-chain ArcSplit analytics', () => {
@@ -186,6 +199,328 @@ describe('on-chain ArcSplit analytics', () => {
       expect(fetchRpc).toHaveBeenCalledTimes(1)
       expect(new URL(String(fetchRpc.mock.calls[0]?.[0])).origin).toBe(rpcUrl)
       expect(originalGetLogs).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('discovers Mainnet candidates through the same-origin API and verifies receipt sender, target, and status', async () => {
+    const storage = createMemoryStorage()
+    const mainnetPayer = '0xabababababababababababababababababababab' as Address
+    const goodHash = `0x${'6'.repeat(64)}` as Hash
+    const wrongSenderHash = `0x${'7'.repeat(64)}` as Hash
+    const wrongTargetHash = `0x${'8'.repeat(64)}` as Hash
+    const failedHash = `0x${'9'.repeat(64)}` as Hash
+    const makeEvent = (hash: Hash) => encodedDistributedLog(
+      ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      hash,
+      13n,
+      { payer: mainnetPayer, totalAmount: 1_500_000n, recipientCount: 2n },
+      3,
+    )
+    const events = new Map([
+      [goodHash, makeEvent(goodHash)],
+      [wrongSenderHash, makeEvent(wrongSenderHash)],
+      [wrongTargetHash, makeEvent(wrongTargetHash)],
+      [failedHash, makeEvent(failedHash)],
+    ])
+    const receipts = new Map([
+      [goodHash, fixtureReceipt(events.get(goodHash)!, { from: mainnetPayer })],
+      [wrongSenderHash, fixtureReceipt(events.get(wrongSenderHash)!, {
+        from: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' as Address,
+      })],
+      [wrongTargetHash, fixtureReceipt(events.get(wrongTargetHash)!, {
+        from: mainnetPayer,
+        to: contract,
+      })],
+      [failedHash, fixtureReceipt(events.get(failedHash)!, {
+        from: mainnetPayer,
+        status: 'reverted',
+      })],
+    ])
+    const fetchApi = vi.fn(async (_input: RequestInfo | URL) => new Response(JSON.stringify({
+      transactionHashes: [...events.keys()],
+      checkpoint: goodHash,
+      nextCursor: null,
+    }), { status: 200 }))
+    const getTransactionReceipt = vi.fn(async ({ hash }: { hash: Hash }) => {
+      const receipt = receipts.get(hash)
+      if (!receipt) throw new Error('Unexpected transaction receipt.')
+      return receipt
+    })
+    const client = {
+      getBlock: vi.fn(async () => ({ timestamp, hash: blockHash })),
+      getBlockNumber: vi.fn(),
+      getBytecode: vi.fn(),
+      getLogs: vi.fn(),
+      getTransactionReceipt,
+    } as unknown as PublicClient
+    const options = {
+      chainId: 5042,
+      networkName: 'Arc Mainnet',
+      contractAddress: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      payer: mainnetPayer,
+    }
+
+    vi.stubGlobal('localStorage', storage)
+    vi.stubGlobal('fetch', fetchApi)
+    try {
+      const result = await scanOnchainDistributions(client, options)
+
+      expect(result.records).toHaveLength(1)
+      expect(result.records[0]).toMatchObject({
+        txHash: goodHash,
+        verificationStatus: 'receipt-verified',
+      })
+      expect(result.records[0]?.payer.toLowerCase()).toBe(mainnetPayer.toLowerCase())
+      expect(result.discoveryComplete).toBe(true)
+      expect(result.discoveryCheckpoint).toBe(goodHash)
+      expect(fetchApi.mock.calls[0]?.[0]).toContain('/api/zerion-transactions?')
+      expect(getTransactionReceipt).toHaveBeenCalledTimes(4)
+      expect(client.getLogs).not.toHaveBeenCalled()
+      expect(client.getBlockNumber).not.toHaveBeenCalled()
+      expect(client.getBytecode).not.toHaveBeenCalled()
+      expect(readOnchainScanCache(options, storage).snapshot?.records).toHaveLength(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('accepts a long third-page cursor and deduplicates hashes across three pages', async () => {
+    const storage = createMemoryStorage()
+    const mainnetPayer = '0xafafafafafafafafafafafafafafafafafafafaf' as Address
+    const hashes = [
+      `0x${'d'.repeat(64)}`,
+      `0x${'e'.repeat(64)}`,
+      `0x${'f'.repeat(64)}`,
+      `0x${'1'.repeat(64)}`,
+    ] as Hash[]
+    const events = new Map<Hash, ReturnType<typeof encodedDistributedLog>>()
+    const receipts = new Map<Hash, ReturnType<typeof fixtureReceipt>>()
+    hashes.forEach((hash, index) => {
+      const event = encodedDistributedLog(
+        ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+        hash,
+        13n + BigInt(index),
+        { payer: mainnetPayer, totalAmount: 1_500_000n, recipientCount: 2n },
+        3,
+      )
+      events.set(hash, event)
+      receipts.set(hash, fixtureReceipt(event, { from: mainnetPayer }))
+    })
+
+    const secondCursor = `https://api.zerion.io/v1/wallets/${mainnetPayer}/transactions/?page%5Bafter%5D=page-2`
+    const thirdCursor = `https://api.zerion.io/v1/wallets/${mainnetPayer}/transactions/?page%5Bafter%5D=${'x'.repeat(8_200)}&page%5Bsize%5D=50&filter%5Bchain_ids%5D=arc&filter%5Btrash%5D=only&currency=EUR`
+    const pageResponse = (
+      transactionHashes: Hash[],
+      nextCursor: string | null,
+    ) => new Response(JSON.stringify({
+      transactionHashes,
+      checkpoint: hashes[0],
+      nextCursor,
+    }), { status: 200 })
+    const requestStartTimes: number[] = []
+    const pages = [
+      pageResponse([hashes[0]!, hashes[1]!], secondCursor),
+      pageResponse([hashes[1]!, hashes[2]!], thirdCursor),
+      pageResponse([hashes[0]!, hashes[2]!, hashes[3]!], null),
+    ]
+    const fetchApi = vi.fn<typeof fetch>(async () => {
+      requestStartTimes.push(Date.now())
+      const page = pages.shift()
+      if (!page) throw new Error('Unexpected Zerion page request.')
+      return page
+    })
+    const getTransactionReceipt = vi.fn(async ({ hash }: { hash: Hash }) => {
+      const receipt = receipts.get(hash)
+      if (!receipt) throw new Error('Unexpected transaction receipt.')
+      return receipt
+    })
+    const client = {
+      getBlock: vi.fn(async () => ({ timestamp, hash: blockHash })),
+      getTransactionReceipt,
+    } as unknown as PublicClient
+    const options = {
+      chainId: 5042,
+      networkName: 'Arc Mainnet',
+      contractAddress: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      payer: mainnetPayer,
+    }
+
+    vi.stubGlobal('localStorage', storage)
+    vi.stubGlobal('fetch', fetchApi)
+    try {
+      const firstScan = scanOnchainDistributions(client, options)
+      const duplicateScan = scanOnchainDistributions(client, options)
+      expect(duplicateScan).toBe(firstScan)
+      const result = await firstScan
+      const thirdRequest = new URL(String(fetchApi.mock.calls[2]?.[0]), 'https://app.example')
+
+      expect(fetchApi).toHaveBeenCalledTimes(3)
+      expect(requestStartTimes).toHaveLength(3)
+      expect(requestStartTimes[1]! - requestStartTimes[0]!).toBeGreaterThanOrEqual(1_100)
+      expect(requestStartTimes[2]! - requestStartTimes[1]!).toBeGreaterThanOrEqual(1_100)
+      expect(thirdRequest.searchParams.get('cursor')).toBe(thirdCursor)
+      expect(result.records.map((record) => record.txHash).sort()).toEqual([...hashes].sort())
+      expect(getTransactionReceipt).toHaveBeenCalledTimes(hashes.length)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('recovers v3 verified records and uses the discovery checkpoint for incremental Mainnet refreshes', async () => {
+    const storage = createMemoryStorage()
+    const mainnetPayer = '0xacacacacacacacacacacacacacacacacacacacac' as Address
+    const oldHash = `0x${'a'.repeat(64)}` as Hash
+    const newHash = `0x${'b'.repeat(64)}` as Hash
+    const makeEvent = (hash: Hash) => encodedDistributedLog(
+      ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      hash,
+      hash === oldHash ? 13n : 14n,
+      { payer: mainnetPayer, totalAmount: 1_500_000n, recipientCount: 2n },
+      3,
+    )
+    const oldEvent = makeEvent(oldHash)
+    const newEvent = makeEvent(newHash)
+    const oldRecord = verifyDistributionReceipt(
+      oldEvent,
+      fixtureReceipt(oldEvent, { from: mainnetPayer }),
+      { timestamp, hash: blockHash },
+      mainnetPayer,
+      {
+        chainId: 5042,
+        networkName: 'Arc Mainnet',
+        contractAddress: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      },
+    )
+    persistAnalyticsCache(storage, ARCSPLIT_MAINNET_ANALYTICS_ADDRESS, [oldRecord], mainnetPayer)
+    const cursor = `https://api.zerion.io/v1/wallets/${mainnetPayer}/transactions/?page%5BlastId%5D=${'x'.repeat(8_200)}`
+    const fetchApi = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        transactionHashes: [oldHash, newHash],
+        checkpoint: newHash,
+        nextCursor: cursor,
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        transactionHashes: [newHash],
+        checkpoint: newHash,
+        nextCursor: null,
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        transactionHashes: [],
+        checkpoint: newHash,
+        nextCursor: cursor,
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        transactionHashes: [],
+        checkpoint: oldHash,
+        nextCursor: null,
+      }), { status: 200 }))
+    const getTransactionReceipt = vi.fn(async ({ hash }: { hash: Hash }) => {
+      if (hash === oldHash) return fixtureReceipt(oldEvent, { from: mainnetPayer })
+      if (hash === newHash) return fixtureReceipt(newEvent, { from: mainnetPayer })
+      throw new Error('Unexpected transaction receipt.')
+    })
+    const client = {
+      getBlock: vi.fn(async () => ({ timestamp, hash: blockHash })),
+      getBlockNumber: vi.fn(),
+      getBytecode: vi.fn(),
+      getLogs: vi.fn(),
+      getTransactionReceipt,
+    } as unknown as PublicClient
+    const options = {
+      chainId: 5042,
+      networkName: 'Arc Mainnet',
+      contractAddress: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      payer: mainnetPayer,
+    }
+
+    vi.stubGlobal('localStorage', storage)
+    vi.stubGlobal('fetch', fetchApi)
+    try {
+      const firstRefresh = await scanOnchainDistributions(client, options)
+      expect(firstRefresh.records.map((record) => record.txHash).sort()).toEqual([newHash, oldHash].sort())
+      expect(firstRefresh.discoveryCheckpoint).toBe(newHash)
+      expect(getTransactionReceipt).toHaveBeenCalledTimes(2)
+      expect(readOnchainScanCache(options, storage).snapshot?.records).toHaveLength(2)
+
+      const secondRefresh = await scanOnchainDistributions(client, options)
+      expect(secondRefresh.records).toHaveLength(2)
+      expect(secondRefresh.discoveryCheckpoint).toBe(newHash)
+      expect(fetchApi).toHaveBeenCalledTimes(4)
+      expect(getTransactionReceipt).toHaveBeenCalledTimes(2)
+      expect(client.getLogs).not.toHaveBeenCalled()
+      const incrementalRequest = new URL(String(fetchApi.mock.calls[2]?.[0]), 'https://app.example')
+      const continuationRequest = new URL(String(fetchApi.mock.calls[3]?.[0]), 'https://app.example')
+      expect(incrementalRequest.searchParams.get('checkpoint')).toBe(newHash)
+      expect(continuationRequest.searchParams.get('checkpoint')).toBe(newHash)
+      expect(continuationRequest.searchParams.get('cursor')).toBe(cursor)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('does not save a new Mainnet discovery checkpoint when candidate receipt verification fails', async () => {
+    const storage = createMemoryStorage()
+    const mainnetPayer = '0xadadadadadadadadadadadadadadadadadadadad' as Address
+    const candidateHash = `0x${'d'.repeat(64)}` as Hash
+    const fetchApi = vi.fn(async () => new Response(JSON.stringify({
+      transactionHashes: [candidateHash],
+      checkpoint: candidateHash,
+      nextCursor: null,
+    }), { status: 200 }))
+    const client = {
+      getTransactionReceipt: vi.fn(async () => {
+        throw new Error('malformed RPC receipt')
+      }),
+    } as unknown as PublicClient
+    const options = {
+      chainId: 5042,
+      networkName: 'Arc Mainnet',
+      contractAddress: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      payer: mainnetPayer,
+    }
+
+    vi.stubGlobal('localStorage', storage)
+    vi.stubGlobal('fetch', fetchApi)
+    try {
+      await expect(scanOnchainDistributions(client, options)).rejects.toThrow(/receipt/i)
+      expect(readOnchainScanCache(options, storage).snapshot).toBeUndefined()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('rejects a Mainnet receipt whose transaction hash differs from the discovered candidate', async () => {
+    const storage = createMemoryStorage()
+    const mainnetPayer = '0xaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeae' as Address
+    const candidateHash = `0x${'d'.repeat(64)}` as Hash
+    const returnedHash = `0x${'e'.repeat(64)}` as Hash
+    const returnedEvent = encodedDistributedLog(
+      ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      returnedHash,
+      13n,
+      { payer: mainnetPayer, totalAmount: 1_500_000n, recipientCount: 2n },
+      3,
+    )
+    vi.stubGlobal('localStorage', storage)
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      transactionHashes: [candidateHash],
+      checkpoint: candidateHash,
+      nextCursor: null,
+    }), { status: 200 })))
+    const client = {
+      getTransactionReceipt: vi.fn(async () =>
+        fixtureReceipt(returnedEvent, { from: mainnetPayer })),
+    } as unknown as PublicClient
+
+    try {
+      await expect(scanOnchainDistributions(client, {
+        chainId: 5042,
+        networkName: 'Arc Mainnet',
+        contractAddress: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+        payer: mainnetPayer,
+      })).rejects.toThrow(/different transaction/i)
     } finally {
       vi.unstubAllGlobals()
     }
@@ -406,19 +741,29 @@ describe('on-chain ArcSplit analytics', () => {
     expect(result.records).toHaveLength(2)
   })
 
-  it('adapts the request range and reuses the saved range while extending a cached scan', async () => {
+  it('reuses a v3 checkpoint and safely falls back for an oversized cached range', async () => {
     const rangeContract = '0x7878787878787878787878787878787878787878' as Address
     const storage = createMemoryStorage()
     vi.stubGlobal('localStorage', storage)
-    let latestBlock = 9_999n
+    const event = fixtureEvent(rangeContract)
+    const verifiedRecord = verifyDistributionReceipt(
+      event,
+      fixtureReceipt(event),
+      { timestamp, hash: blockHash },
+      payer,
+      { chainId: 5042, networkName: 'Arc Mainnet', contractAddress: rangeContract },
+    )
+    let latestBlock = 1_499n
     const requests: Array<{ fromBlock: bigint; toBlock: bigint }> = []
     const client = {
       getBlockNumber: vi.fn(() => Promise.resolve(latestBlock)),
       getBlock: vi.fn(() => Promise.resolve({ timestamp, hash: blockHash })),
-      getBytecode: vi.fn(() => Promise.resolve('0x6000')),
+      getBytecode: vi.fn(({ blockNumber }: { blockNumber: bigint }) =>
+        Promise.resolve(blockNumber >= 10n ? '0x6000' as Hex : '0x')),
+      getTransactionReceipt: vi.fn(() => Promise.resolve(fixtureReceipt(event))),
       getLogs: vi.fn(({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
         requests.push({ fromBlock, toBlock })
-        if (toBlock - fromBlock + 1n > 5_000n) {
+        if (toBlock - fromBlock + 1n > 500n) {
           return Promise.reject(new Error('Request exceeds defined limit'))
         }
         return Promise.resolve([])
@@ -431,41 +776,49 @@ describe('on-chain ArcSplit analytics', () => {
       contractAddress: rangeContract,
       payer,
     }
-    storage.setItem(
-      `arcsplit:onchain-analytics:v2:5042:${rangeContract}:${payer}`,
-      JSON.stringify({
-        version: 2,
-        complete: true,
-        chainId: 5042,
-        contractAddress: rangeContract,
-        payer,
-        deploymentBlock: '0',
-        scannedThroughBlock: '999',
-        scannedThroughHash: blockHash,
-        adaptiveBlockRange: '1000',
-        records: [],
-      }),
-    )
+    persistAnalyticsCache(storage, rangeContract, [verifiedRecord])
+    const cacheKey = `arcsplit:onchain-analytics:v3:5042:${rangeContract}:${payer}`
+    const parsedCache: unknown = JSON.parse(storage.getItem(cacheKey) ?? '{}')
+    if (typeof parsedCache !== 'object' || parsedCache === null) {
+      throw new Error('Expected the stored analytics cache to be an object.')
+    }
+    const cached = parsedCache as Record<string, unknown>
+    cached.scannedThroughBlock = '999'
+    cached.adaptiveBlockRange = '10000'
+    storage.setItem(cacheKey, JSON.stringify(cached))
 
     try {
+      const cachedSnapshot = readOnchainScanCache(options, storage).snapshot
+      expect(cachedSnapshot?.coverage.scannedThroughBlock).toBe(999n)
+      expect(cachedSnapshot?.adaptiveBlockRange).toBe(500n)
+      expect(cachedSnapshot?.records).toHaveLength(1)
+
       const result = await scanOnchainDistributions(client, options)
 
-      expect(requests[0]).toEqual({ fromBlock: 0n, toBlock: 9_999n })
-      expect(requests).toContainEqual({ fromBlock: 0n, toBlock: 4_999n })
-      expect(requests).toContainEqual({ fromBlock: 5_000n, toBlock: 9_999n })
-      expect(result.coverage.scannedThroughBlock).toBe(9_999n)
-      expect(result.adaptiveBlockRange).toBe(5_000n)
-      expect(readOnchainScanCache(options).snapshot?.adaptiveBlockRange).toBe(5_000n)
-      expect(JSON.parse(storage.getItem(
-        `arcsplit:onchain-analytics:v3:5042:${rangeContract}:${payer}`,
-      ) ?? '{}')).toMatchObject({ version: 3, adaptiveBlockRange: '5000' })
+      expect(requests[0]).toEqual({ fromBlock: 1_000n, toBlock: 1_499n })
+      expect(result.coverage.scannedThroughBlock).toBe(1_499n)
+      expect(result.adaptiveBlockRange).toBe(500n)
+      expect(result.records).toEqual([
+        expect.objectContaining({ txHash, verificationStatus: 'receipt-verified' }),
+      ])
+      expect(readOnchainScanCache(options, storage).snapshot).toMatchObject({
+        coverage: { scannedThroughBlock: 1_499n },
+        adaptiveBlockRange: 500n,
+      })
+      expect(JSON.parse(storage.getItem(cacheKey) ?? '{}')).toMatchObject({
+        version: 3,
+        adaptiveBlockRange: '500',
+      })
 
-      latestBlock = 14_999n
+      latestBlock = 1_999n
       const extended = await scanOnchainDistributions(client, options)
 
-      expect(requests[requests.length - 1]).toEqual({ fromBlock: 10_000n, toBlock: 14_999n })
-      expect(extended.coverage.scannedThroughBlock).toBe(14_999n)
-      expect(extended.adaptiveBlockRange).toBe(5_000n)
+      expect(requests[requests.length - 1]).toEqual({ fromBlock: 1_500n, toBlock: 1_999n })
+      expect(extended.coverage.scannedThroughBlock).toBe(1_999n)
+      expect(extended.adaptiveBlockRange).toBe(500n)
+      expect(extended.records).toEqual([
+        expect.objectContaining({ txHash, verificationStatus: 'receipt-verified' }),
+      ])
     } finally {
       vi.unstubAllGlobals()
     }
@@ -532,6 +885,7 @@ describe('on-chain ArcSplit analytics', () => {
       blockNumber: 13n,
       blockHash,
       status: 'success' as const,
+      from: payer,
       to: repeatedContract,
       logs: [
         encodedPayoutLog(repeatedContract, sharedHash, 13n, alice, 1_000_000n, 0),
@@ -1724,6 +2078,115 @@ describe('on-chain ArcSplit analytics', () => {
     }
   }, 20_000)
 
+  it('splits a combined range-limit and rate-limit error down to single blocks while preserving verified records', async () => {
+    const storage = createMemoryStorage()
+    const combinedErrorContract = '0x8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e' as Address
+    const event = fixtureEvent(combinedErrorContract)
+    const verifiedRecord = verifyDistributionReceipt(
+      event,
+      fixtureReceipt(event),
+      { timestamp, hash: blockHash },
+      payer,
+      { chainId: 5042, networkName: 'Arc Mainnet', contractAddress: combinedErrorContract },
+    )
+    const options = {
+      chainId: 5042,
+      networkName: 'Arc Mainnet',
+      contractAddress: combinedErrorContract,
+      payer,
+    }
+    vi.stubGlobal('localStorage', storage)
+    persistAnalyticsCache(storage, combinedErrorContract, [verifiedRecord])
+    const cacheKey = `arcsplit:onchain-analytics:v3:5042:${combinedErrorContract}:${payer}`
+    const parsedCache: unknown = JSON.parse(storage.getItem(cacheKey) ?? '{}')
+    if (typeof parsedCache !== 'object' || parsedCache === null) {
+      throw new Error('Expected the stored analytics cache to be an object.')
+    }
+    const cached = parsedCache as Record<string, unknown>
+    cached.scannedThroughBlock = '999'
+    cached.adaptiveBlockRange = '2'
+    storage.setItem(cacheKey, JSON.stringify(cached))
+
+    const ranges: Array<{ fromBlock: bigint; toBlock: bigint }> = []
+    const combinedError = Object.assign(
+      new Error('Request exceeds defined limit'),
+      { details: 'rate limit exceeded' },
+    )
+    const client = {
+      getBlockNumber: vi.fn(() => Promise.resolve(1_001n)),
+      getBlock: vi.fn(() => Promise.resolve({ timestamp, hash: blockHash })),
+      getBytecode: vi.fn(({ blockNumber }: { blockNumber: bigint }) =>
+        Promise.resolve(blockNumber >= 10n ? '0x6000' : '0x')),
+      getTransactionReceipt: vi.fn(() => Promise.resolve(fixtureReceipt(event))),
+      getLogs: vi.fn(({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
+        ranges.push({ fromBlock, toBlock })
+        return toBlock > fromBlock
+          ? Promise.reject(combinedError)
+          : Promise.resolve([])
+      }),
+    } as unknown as PublicClient
+
+    try {
+      const result = await scanOnchainDistributions(client, options)
+
+      expect(ranges).toEqual([
+        { fromBlock: 1_000n, toBlock: 1_001n },
+        { fromBlock: 1_000n, toBlock: 1_000n },
+        { fromBlock: 1_001n, toBlock: 1_001n },
+      ])
+      expect(result.coverage.scannedThroughBlock).toBe(1_001n)
+      expect(result.adaptiveBlockRange).toBe(1n)
+      expect(result.records).toEqual([
+        expect.objectContaining({ txHash, verificationStatus: 'receipt-verified' }),
+      ])
+      expect(readOnchainScanCache(options, storage).snapshot).toMatchObject({
+        coverage: { scannedThroughBlock: 1_001n },
+        records: [expect.objectContaining({ txHash })],
+      })
+      expect(readLiveOnchainScanCache(options).snapshot?.records).toEqual([
+        expect.objectContaining({ txHash, verificationStatus: 'receipt-verified' }),
+      ])
+      const savedCache: unknown = JSON.parse(storage.getItem(cacheKey) ?? '{}')
+      expect(savedCache).toMatchObject({ version: 3 })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('retries a single-block query when its combined range and rate-limit error is transient', async () => {
+    const address = '0x8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d' as Address
+    const requestStartedAt: number[] = []
+    const combinedError = Object.assign(
+      new Error('Request exceeds defined limit'),
+      { details: 'rate limit exceeded' },
+    )
+    const getLogs = vi.fn(({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
+      requestStartedAt.push(Date.now())
+      expect({ fromBlock, toBlock }).toEqual({ fromBlock: 10n, toBlock: 10n })
+      return requestStartedAt.length === 1
+        ? Promise.reject(combinedError)
+        : Promise.resolve([])
+    })
+    const client = {
+      getBlockNumber: vi.fn(() => Promise.resolve(10n)),
+      getBlock: vi.fn(() => Promise.resolve({ timestamp, hash: blockHash })),
+      getBytecode: vi.fn(({ blockNumber }: { blockNumber: bigint }) =>
+        Promise.resolve(blockNumber >= 10n ? '0x6000' as Hex : '0x')),
+      getLogs,
+    } as unknown as PublicClient
+
+    const result = await scanOnchainDistributions(client, {
+      chainId: 5042,
+      networkName: 'Arc Mainnet',
+      contractAddress: address,
+      payer,
+    })
+
+    expect(result.coverage.scannedThroughBlock).toBe(10n)
+    expect(getLogs).toHaveBeenCalledTimes(2)
+    expect(requestStartedAt[1]! - requestStartedAt[0]!).toBeGreaterThanOrEqual(2_000)
+  })
+
   it('keeps a 100-block range intact through rate limiting and resumes from its verified checkpoint', async () => {
     const storage = createMemoryStorage()
     const rateLimitedContract = '0x8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f' as Address
@@ -1752,10 +2215,7 @@ describe('on-chain ArcSplit analytics', () => {
     let latestBlock = 34_538_554n
     let rateLimited = true
     const ranges: Array<{ fromBlock: bigint; toBlock: bigint }> = []
-    const rateLimitError = Object.assign(
-      new Error('Request exceeds defined limit'),
-      { details: 'rate limit exceeded' },
-    )
+    const rateLimitError = new Error('rate limit exceeded')
     const getLogs = vi.fn(({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
       ranges.push({ fromBlock, toBlock })
       return rateLimited ? Promise.reject(rateLimitError) : Promise.resolve([])
@@ -1955,7 +2415,7 @@ describe('on-chain ArcSplit analytics', () => {
       expect(getLogs).toHaveBeenCalledTimes(3)
       expect(maxActiveLogRequests).toBe(1)
       for (let index = 1; index < logRequestStarts.length; index += 1) {
-        expect(logRequestStarts[index]! - logRequestStarts[index - 1]!).toBeGreaterThanOrEqual(250)
+        expect(logRequestStarts[index]! - logRequestStarts[index - 1]!).toBeGreaterThanOrEqual(1_990)
       }
     } finally {
       vi.unstubAllGlobals()

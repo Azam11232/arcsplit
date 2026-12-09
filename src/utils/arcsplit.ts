@@ -8,6 +8,7 @@
 import { getUsdc, requireChain } from '@/onchain-facts'
 import { AmountError, formatUnitsExact, parseUsdc as parseUsdcExact } from '@/onchain-money'
 import { isAddress, type Address } from 'viem'
+import { ARCSPLIT_MAINNET_ANALYTICS_ADDRESS } from './arcsplitMainnetAddress'
 
 export const ARC_MAINNET_CHAIN_ID = 5042
 export const ARC_TESTNET_CHAIN_ID = 5042002
@@ -46,7 +47,7 @@ export const ARCSPLIT_MAINNET_LEGACY_ADDRESS =
   )
 export const ARCSPLIT_ADDRESS = ARCSPLIT_MAINNET_LEGACY_ADDRESS
 export const ARCSPLIT_MAINNET_NEXT_ADDRESS = validateContractAddress(
-  '0xF13199D9bbf965eE10f41b531Ee4aa660bB54738',
+  ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
   'ArcSplit Mainnet next address',
 )
 export const ARCSPLIT_MAINNET_USE_NEXT_ADDRESS = true
