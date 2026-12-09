@@ -38,6 +38,7 @@ interface ZerionApiRequest {
 interface ZerionApiResponse {
   status(code: number): ZerionApiResponse
   json(body: unknown): void
+  setHeader?(name: string, value: string): void
 }
 
 type ZerionFetcher = typeof fetch
@@ -46,6 +47,8 @@ export class ZerionTransactionsApiError extends Error {
   constructor(
     readonly statusCode: number,
     message: string,
+    readonly retryAfter?: string,
+    readonly secondReset?: string,
   ) {
     super(message)
     this.name = 'ZerionTransactionsApiError'
@@ -136,7 +139,7 @@ function sanitizedRateLimitHeaderValue(
     ) {
       return undefined
     }
-    return retryDate.toISOString()
+    return retryDate.toUTCString()
   }
 
   if (name === 'RateLimit-Org-Tier') {
@@ -277,6 +280,12 @@ export async function fetchZerionTransactionsPage(
     throw new ZerionTransactionsApiError(502, 'Zerion transaction discovery failed.')
   }
   if (!response.ok) {
+    const rateLimitHeaders = rateLimitHeaderValues(response.headers, [
+      apiKey,
+      address,
+      contractAddress,
+      cursor,
+    ])
     logUpstreamFailure(
       true,
       response.status,
@@ -286,14 +295,14 @@ export async function fetchZerionTransactionsPage(
         contractAddress,
         cursor,
       ]),
-      rateLimitHeaderValues(response.headers, [
-        apiKey,
-        address,
-        contractAddress,
-        cursor,
-      ]),
+      rateLimitHeaders,
     )
-    throw new ZerionTransactionsApiError(502, 'Zerion transaction discovery failed.')
+    throw new ZerionTransactionsApiError(
+      response.status === 429 ? 429 : 502,
+      'Zerion transaction discovery failed.',
+      rateLimitHeaders['Retry-After'],
+      rateLimitHeaders['RateLimit-Org-Second-Reset'],
+    )
   }
 
   let payload: unknown
@@ -407,6 +416,12 @@ export async function handleZerionTransactions(
     const message = error instanceof ZerionTransactionsApiError
       ? error.message
       : 'Zerion transaction discovery failed.'
+    if (error instanceof ZerionTransactionsApiError && error.statusCode === 429) {
+      if (error.retryAfter) response.setHeader?.('Retry-After', error.retryAfter)
+      if (error.secondReset) {
+        response.setHeader?.('RateLimit-Org-Second-Reset', error.secondReset)
+      }
+    }
     response.status(statusCode).json({ error: message })
   }
 }

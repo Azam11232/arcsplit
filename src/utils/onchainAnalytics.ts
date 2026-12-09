@@ -13,6 +13,10 @@ import { ARC_MAINNET_CHAIN_ID, getArcNetwork } from './arcsplit'
 import { ARCSPLIT_MAINNET_ANALYTICS_ADDRESS } from './arcsplitMainnetAddress'
 import type { SplitHistoryEntry } from './splitStorage'
 import { redactTelemetryText } from './telemetrySecurity'
+import {
+  createZerionRequestScheduler,
+  ZerionRateLimitError,
+} from './zerionRequestScheduler'
 
 const distributedEvent = parseAbiItem(
   'event Distributed(address indexed payer, uint256 totalAmount, uint256 recipientCount)',
@@ -1934,6 +1938,7 @@ interface MainnetDiscoveryPage {
   nextCursor: string | null
 }
 
+const zerionRequestScheduler = createZerionRequestScheduler<MainnetDiscoveryPage>()
 const ZERION_MAX_PAGES_PER_SCAN = 10_000
 const TRANSACTION_HASH_PATTERN = /^0x[0-9a-f]{64}$/i
 
@@ -1962,48 +1967,57 @@ async function fetchMainnetDiscoveryPage(
   if (checkpoint) query.set('checkpoint', checkpoint)
   if (cursor) query.set('cursor', cursor)
 
-  let response: Response
-  try {
-    response = await fetch(`/api/zerion-transactions?${query.toString()}`, {
-      headers: { Accept: 'application/json' },
-    })
-  } catch {
-    throw new Error('Zerion transaction discovery could not be reached.')
-  }
-  if (!response.ok) {
-    throw new Error(`Zerion transaction discovery failed with status ${response.status}.`)
-  }
+  const requestUrl = `/api/zerion-transactions?${query.toString()}`
+  return zerionRequestScheduler.schedule(requestUrl, async () => {
+    let response: Response
+    try {
+      response = await fetch(requestUrl, {
+        headers: { Accept: 'application/json' },
+      })
+    } catch {
+      throw new Error('Zerion transaction discovery could not be reached.')
+    }
+    if (response.status === 429) {
+      throw new ZerionRateLimitError(
+        response.headers.get('Retry-After'),
+        response.headers.get('RateLimit-Org-Second-Reset'),
+      )
+    }
+    if (!response.ok) {
+      throw new Error(`Zerion transaction discovery failed with status ${response.status}.`)
+    }
 
-  let payload: unknown
-  try {
-    payload = await response.json()
-  } catch {
-    throw new Error('Zerion transaction discovery returned an invalid response.')
-  }
-  if (!payload || typeof payload !== 'object') {
-    throw new Error('Zerion transaction discovery returned an invalid response.')
-  }
-  const page = payload as Record<string, unknown>
-  const nextCursor = page.nextCursor
-  if (!isValidDiscoveryCursor(nextCursor)) {
-    logCursorValidationFailure('api-response-nextCursor', nextCursor)
-    throw new Error('Zerion transaction discovery returned an invalid page.')
-  }
-  if (
-    !Array.isArray(page.transactionHashes)
-    || !page.transactionHashes.every((hash) =>
-      typeof hash === 'string' && TRANSACTION_HASH_PATTERN.test(hash))
-    || (page.checkpoint !== null
-      && (typeof page.checkpoint !== 'string' || !TRANSACTION_HASH_PATTERN.test(page.checkpoint)))
-  ) {
-    throw new Error('Zerion transaction discovery returned an invalid page.')
-  }
+    let payload: unknown
+    try {
+      payload = await response.json()
+    } catch {
+      throw new Error('Zerion transaction discovery returned an invalid response.')
+    }
+    if (!payload || typeof payload !== 'object') {
+      throw new Error('Zerion transaction discovery returned an invalid response.')
+    }
+    const page = payload as Record<string, unknown>
+    const nextCursor = page.nextCursor
+    if (!isValidDiscoveryCursor(nextCursor)) {
+      logCursorValidationFailure('api-response-nextCursor', nextCursor)
+      throw new Error('Zerion transaction discovery returned an invalid page.')
+    }
+    if (
+      !Array.isArray(page.transactionHashes)
+      || !page.transactionHashes.every((hash) =>
+        typeof hash === 'string' && TRANSACTION_HASH_PATTERN.test(hash))
+      || (page.checkpoint !== null
+        && (typeof page.checkpoint !== 'string' || !TRANSACTION_HASH_PATTERN.test(page.checkpoint)))
+    ) {
+      throw new Error('Zerion transaction discovery returned an invalid page.')
+    }
 
-  return {
-    transactionHashes: page.transactionHashes,
-    checkpoint: page.checkpoint,
-    nextCursor,
-  }
+    return {
+      transactionHashes: page.transactionHashes,
+      checkpoint: page.checkpoint,
+      nextCursor,
+    }
+  })
 }
 
 async function discoverMainnetTransactions(

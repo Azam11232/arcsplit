@@ -604,7 +604,7 @@ describe('useOnchainAnalytics', () => {
     }
   })
 
-  it('keeps the saved preview visible when refreshed during a running synchronization', async () => {
+  it('keeps the saved preview visible and coalesces duplicate refreshes during a running synchronization', async () => {
     const cachedRecord = {
       id: '5042:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0',
       chainId: 5042,
@@ -635,7 +635,11 @@ describe('useOnchainAnalytics', () => {
     const hook = renderHook(() => useOnchainAnalytics(mainnetWallet, 5042))
 
     await waitFor(() => expect(mocks.scan).toHaveBeenCalledOnce())
-    act(() => hook.result.current.refresh())
+    act(() => {
+      hook.result.current.refresh()
+      hook.result.current.retry()
+      hook.result.current.refresh()
+    })
     await waitFor(() => expect(mocks.scan).toHaveBeenCalledTimes(2))
 
     expect(hook.result.current.state.status).toBe('loading')

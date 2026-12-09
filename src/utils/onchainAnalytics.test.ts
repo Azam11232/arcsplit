@@ -319,10 +319,18 @@ describe('on-chain ArcSplit analytics', () => {
       checkpoint: hashes[0],
       nextCursor,
     }), { status: 200 })
-    const fetchApi = vi.fn()
-      .mockResolvedValueOnce(pageResponse([hashes[0]!, hashes[1]!], secondCursor))
-      .mockResolvedValueOnce(pageResponse([hashes[1]!, hashes[2]!], thirdCursor))
-      .mockResolvedValueOnce(pageResponse([hashes[0]!, hashes[2]!, hashes[3]!], null))
+    const requestStartTimes: number[] = []
+    const pages = [
+      pageResponse([hashes[0]!, hashes[1]!], secondCursor),
+      pageResponse([hashes[1]!, hashes[2]!], thirdCursor),
+      pageResponse([hashes[0]!, hashes[2]!, hashes[3]!], null),
+    ]
+    const fetchApi = vi.fn<typeof fetch>(async () => {
+      requestStartTimes.push(Date.now())
+      const page = pages.shift()
+      if (!page) throw new Error('Unexpected Zerion page request.')
+      return page
+    })
     const getTransactionReceipt = vi.fn(async ({ hash }: { hash: Hash }) => {
       const receipt = receipts.get(hash)
       if (!receipt) throw new Error('Unexpected transaction receipt.')
@@ -342,10 +350,16 @@ describe('on-chain ArcSplit analytics', () => {
     vi.stubGlobal('localStorage', storage)
     vi.stubGlobal('fetch', fetchApi)
     try {
-      const result = await scanOnchainDistributions(client, options)
+      const firstScan = scanOnchainDistributions(client, options)
+      const duplicateScan = scanOnchainDistributions(client, options)
+      expect(duplicateScan).toBe(firstScan)
+      const result = await firstScan
       const thirdRequest = new URL(String(fetchApi.mock.calls[2]?.[0]), 'https://app.example')
 
       expect(fetchApi).toHaveBeenCalledTimes(3)
+      expect(requestStartTimes).toHaveLength(3)
+      expect(requestStartTimes[1]! - requestStartTimes[0]!).toBeGreaterThanOrEqual(1_100)
+      expect(requestStartTimes[2]! - requestStartTimes[1]!).toBeGreaterThanOrEqual(1_100)
       expect(thirdRequest.searchParams.get('cursor')).toBe(thirdCursor)
       expect(result.records.map((record) => record.txHash).sort()).toEqual([...hashes].sort())
       expect(getTransactionReceipt).toHaveBeenCalledTimes(hashes.length)

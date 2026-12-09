@@ -50,10 +50,14 @@ function jsonResponse(body: unknown, status = 200): Response {
 function createApiResponse() {
   let statusCode = 0
   let body: unknown
+  const headers: Record<string, string> = {}
   const response = {
     status(code: number) {
       statusCode = code
       return response
+    },
+    setHeader(name: string, value: string) {
+      headers[name] = value
     },
     json(value: unknown) {
       body = value
@@ -63,6 +67,7 @@ function createApiResponse() {
     response,
     get statusCode() { return statusCode },
     get body() { return body },
+    get headers() { return { ...headers } },
   }
 }
 
@@ -386,7 +391,7 @@ describe('Zerion transaction discovery API', () => {
       },
     }, result.response, apiKey, fetcher)
 
-    expect(result.statusCode).toBe(502)
+    expect(result.statusCode).toBe(429)
     expect(result.body).toEqual({ error: 'Zerion transaction discovery failed.' })
     expect(warn).toHaveBeenCalledWith(
       '[zerion-transactions] upstream request diagnostic',
@@ -409,6 +414,40 @@ describe('Zerion transaction discovery API', () => {
     ]) {
       expect(logged).not.toContain(sensitiveValue)
     }
+  })
+
+  it('returns a generic 429 with only safe retry timing headers', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const fetcher: typeof fetch = vi.fn(async () => new Response('{}', {
+      status: 429,
+      statusText: 'Too Many Requests',
+      headers: {
+        'Retry-After': '2',
+        'RateLimit-Org-Second-Reset': '1',
+        'RateLimit-Org-Day-Remaining': '280',
+        'RateLimit-Org-Tier': 'demo',
+        'X-Unlisted-Header': 'private-upstream-value',
+      },
+    }))
+    const result = createApiResponse()
+
+    await handleZerionTransactions({
+      method: 'GET',
+      query: {
+        address: wallet,
+        contract: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      },
+    }, result.response, apiKey, fetcher)
+
+    expect(result.statusCode).toBe(429)
+    expect(result.body).toEqual({ error: 'Zerion transaction discovery failed.' })
+    expect(result.headers).toEqual({
+      'Retry-After': '2',
+      'RateLimit-Org-Second-Reset': '1',
+    })
+    expect(JSON.stringify(result.body)).not.toContain(apiKey)
+    expect(JSON.stringify(result.headers)).not.toContain('private-upstream-value')
+    expect(warn).toHaveBeenCalledOnce()
   })
 
   it('logs only the exception name for production fetch failures', async () => {
