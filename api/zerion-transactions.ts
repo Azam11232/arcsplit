@@ -68,16 +68,13 @@ function fetchExceptionName(error: unknown): string {
   return /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(name) ? name : 'Error'
 }
 
-function logDevelopmentUpstreamFailure(
+function logUpstreamFailure(
   responseReceived: boolean,
   statusCode: number | null,
   outcome: 'fetch-failed' | 'non-2xx',
   detail: string,
 ): void {
-  if (process.env.NODE_ENV !== 'development') return
-
   console.warn('[zerion-transactions] upstream request diagnostic', {
-    upstreamRequestAttempted: true,
     upstreamResponseReceived: responseReceived,
     statusCode,
     outcome,
@@ -169,7 +166,7 @@ export async function fetchZerionTransactionsPage(
       },
     })
   } catch (error) {
-    logDevelopmentUpstreamFailure(
+    logUpstreamFailure(
       false,
       null,
       'fetch-failed',
@@ -178,7 +175,7 @@ export async function fetchZerionTransactionsPage(
     throw new ZerionTransactionsApiError(502, 'Zerion transaction discovery failed.')
   }
   if (!response.ok) {
-    logDevelopmentUpstreamFailure(
+    logUpstreamFailure(
       true,
       response.status,
       'non-2xx',

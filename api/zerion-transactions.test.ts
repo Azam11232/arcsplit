@@ -270,32 +270,12 @@ describe('Zerion transaction discovery API', () => {
     expect(JSON.stringify(warn.mock.calls)).not.toContain(apiKey)
   })
 
-  it('returns generic upstream errors without logging or exposing the server key', async () => {
-    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const fetcher: typeof fetch = vi.fn(async () => jsonResponse({ error: apiKey }, 500))
-    const result = createApiResponse()
-
-    await handleZerionTransactions({
-      method: 'GET',
-      query: {
-        address: wallet,
-        contract: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
-      },
-    }, result.response, apiKey, fetcher)
-
-    expect(result.statusCode).toBe(502)
-    expect(JSON.stringify(result.body)).not.toContain(apiKey)
-    expect(log).not.toHaveBeenCalled()
-    expect(warn).not.toHaveBeenCalled()
-    expect(error).not.toHaveBeenCalled()
-  })
-
-  it('logs sanitized non-2xx diagnostics only in development', async () => {
-    vi.stubEnv('NODE_ENV', 'development')
+  it('logs sanitized non-2xx diagnostics in production without exposing upstream details', async () => {
+    vi.stubEnv('NODE_ENV', 'production')
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const transactionHash = `0x${'a'.repeat(64)}`
+    const cursor = `https://api.zerion.io/v1/wallets/${wallet}/transactions/?page%5Bafter%5D=private-cursor-value`
+    const requestUrl = cursor
     const fetcher: typeof fetch = vi.fn(async () => new Response(
       JSON.stringify({
         message: apiKey,
@@ -314,6 +294,7 @@ describe('Zerion transaction discovery API', () => {
       query: {
         address: wallet,
         contract: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+        cursor,
       },
     }, result.response, apiKey, fetcher)
 
@@ -322,7 +303,6 @@ describe('Zerion transaction discovery API', () => {
     expect(warn).toHaveBeenCalledWith(
       '[zerion-transactions] upstream request diagnostic',
       {
-        upstreamRequestAttempted: true,
         upstreamResponseReceived: true,
         statusCode: 401,
         outcome: 'non-2xx',
@@ -330,17 +310,29 @@ describe('Zerion transaction discovery API', () => {
       },
     )
     const logged = JSON.stringify(warn.mock.calls)
-    expect(logged).not.toContain(apiKey)
-    expect(logged).not.toContain(transactionHash)
-    expect(logged).not.toContain('raw-upstream-body')
-    expect(logged).not.toContain('Authorization')
+    for (const sensitiveValue of [
+      apiKey,
+      transactionHash,
+      'raw-upstream-body',
+      'Authorization',
+      wallet,
+      ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      cursor,
+      requestUrl,
+    ]) {
+      expect(logged).not.toContain(sensitiveValue)
+    }
   })
 
-  it('logs only the exception name when the upstream fetch fails', async () => {
-    vi.stubEnv('NODE_ENV', 'development')
+  it('logs only the exception name for production fetch failures', async () => {
+    vi.stubEnv('NODE_ENV', 'production')
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const cursor = `https://api.zerion.io/v1/wallets/${wallet}/transactions/?page%5Bafter%5D=private-cursor-value`
+    const requestUrl = cursor
     const fetcher: typeof fetch = vi.fn(async () => {
-      throw new TypeError(`fetch failed with ${apiKey}`)
+      throw new TypeError(
+        `fetch failed for ${requestUrl} with ${apiKey} and ${ARCSPLIT_MAINNET_ANALYTICS_ADDRESS} Authorization raw-upstream-body`,
+      )
     })
     const result = createApiResponse()
 
@@ -349,21 +341,33 @@ describe('Zerion transaction discovery API', () => {
       query: {
         address: wallet,
         contract: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+        cursor,
       },
     }, result.response, apiKey, fetcher)
 
     expect(result.statusCode).toBe(502)
+    expect(result.body).toEqual({ error: 'Zerion transaction discovery failed.' })
     expect(warn).toHaveBeenCalledWith(
       '[zerion-transactions] upstream request diagnostic',
       {
-        upstreamRequestAttempted: true,
         upstreamResponseReceived: false,
         statusCode: null,
         outcome: 'fetch-failed',
         detail: 'TypeError',
       },
     )
-    expect(JSON.stringify(warn.mock.calls)).not.toContain(apiKey)
+    const logged = JSON.stringify(warn.mock.calls)
+    for (const sensitiveValue of [
+      apiKey,
+      wallet,
+      ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      cursor,
+      requestUrl,
+      'Authorization',
+      'raw-upstream-body',
+    ]) {
+      expect(logged).not.toContain(sensitiveValue)
+    }
   })
 
   it('requires the server-side API key and does not call Zerion when it is absent', async () => {
