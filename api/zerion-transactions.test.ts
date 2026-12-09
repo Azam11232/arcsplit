@@ -284,7 +284,26 @@ describe('Zerion transaction discovery API', () => {
       }),
       {
         status: 401,
-        statusText: `Unauthorized ${apiKey} ${transactionHash}`,
+        statusText: `Unauthorized ${apiKey} ${transactionHash} ${cursor}`,
+        headers: {
+          'RateLimit-Org-Second-Limit': '3',
+          'RateLimit-Org-Second-Remaining': '0',
+          'RateLimit-Org-Second-Reset': '2',
+          'RateLimit-Org-Day-Limit': '100',
+          'RateLimit-Org-Day-Remaining': '17',
+          'RateLimit-Org-Day-Reset': '10',
+          'RateLimit-Org-Month-Limit': '1000',
+          'RateLimit-Org-Month-Remaining': '99',
+          'RateLimit-Org-Month-Reset': '20',
+          'RateLimit-FreeOrgIP-Limit': '10',
+          'RateLimit-FreeOrgIP-Remaining': '8',
+          'RateLimit-FreeOrgIP-Reset': '1',
+          'Retry-After': '30',
+          'RateLimit-Org-Tier': 'free',
+          Authorization: 'Bearer upstream-header-secret',
+          'X-Api-Key': apiKey,
+          'X-Unlisted-Header': 'unlisted-header-secret',
+        },
       },
     ))
     const result = createApiResponse()
@@ -306,7 +325,21 @@ describe('Zerion transaction discovery API', () => {
         upstreamResponseReceived: true,
         statusCode: 401,
         outcome: 'non-2xx',
-        detail: 'Unauthorized [redacted] [redacted]',
+        detail: 'Unauthorized [redacted] [redacted] [redacted]',
+        'RateLimit-Org-Second-Limit': '3',
+        'RateLimit-Org-Second-Remaining': '0',
+        'RateLimit-Org-Second-Reset': '2',
+        'RateLimit-Org-Day-Limit': '100',
+        'RateLimit-Org-Day-Remaining': '17',
+        'RateLimit-Org-Day-Reset': '10',
+        'RateLimit-Org-Month-Limit': '1000',
+        'RateLimit-Org-Month-Remaining': '99',
+        'RateLimit-Org-Month-Reset': '20',
+        'RateLimit-FreeOrgIP-Limit': '10',
+        'RateLimit-FreeOrgIP-Remaining': '8',
+        'RateLimit-FreeOrgIP-Reset': '1',
+        'Retry-After': '30',
+        'RateLimit-Org-Tier': 'free',
       },
     )
     const logged = JSON.stringify(warn.mock.calls)
@@ -315,10 +348,64 @@ describe('Zerion transaction discovery API', () => {
       transactionHash,
       'raw-upstream-body',
       'Authorization',
+      'Bearer upstream-header-secret',
+      'unlisted-header-secret',
       wallet,
       ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
       cursor,
       requestUrl,
+    ]) {
+      expect(logged).not.toContain(sensitiveValue)
+    }
+  })
+
+  it('omits unsafe values from allowlisted rate limit headers', async () => {
+    vi.stubEnv('NODE_ENV', 'production')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const cursor = `https://api.zerion.io/v1/wallets/${wallet}/transactions/?page%5Bafter%5D=private-cursor-value`
+    const retryUrl = `https://api.zerion.io/v1/wallets/${wallet}/transactions/?cursor=private-cursor-value`
+    const fetcher: typeof fetch = vi.fn(async () => new Response('{}', {
+      status: 429,
+      statusText: 'Too Many Requests',
+      headers: {
+        'RateLimit-Org-Second-Remaining': apiKey,
+        'RateLimit-Org-Day-Limit': '12',
+        'RateLimit-Org-Tier': `free-${apiKey}`,
+        'Retry-After': retryUrl,
+        'X-Unlisted-Header': 'unlisted-header-secret',
+      },
+    }))
+    const result = createApiResponse()
+
+    await handleZerionTransactions({
+      method: 'GET',
+      query: {
+        address: wallet,
+        contract: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+        cursor,
+      },
+    }, result.response, apiKey, fetcher)
+
+    expect(result.statusCode).toBe(502)
+    expect(result.body).toEqual({ error: 'Zerion transaction discovery failed.' })
+    expect(warn).toHaveBeenCalledWith(
+      '[zerion-transactions] upstream request diagnostic',
+      {
+        upstreamResponseReceived: true,
+        statusCode: 429,
+        outcome: 'non-2xx',
+        detail: 'Too Many Requests',
+        'RateLimit-Org-Day-Limit': '12',
+      },
+    )
+    const logged = JSON.stringify(warn.mock.calls)
+    for (const sensitiveValue of [
+      apiKey,
+      wallet,
+      ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      cursor,
+      retryUrl,
+      'unlisted-header-secret',
     ]) {
       expect(logged).not.toContain(sensitiveValue)
     }

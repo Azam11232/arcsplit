@@ -5,6 +5,24 @@ import { ARCSPLIT_MAINNET_ANALYTICS_ADDRESS } from '../src/utils/arcsplitMainnet
 const ZERION_API_ORIGIN = 'https://api.zerion.io'
 const ZERION_PAGE_SIZE = '100'
 const HASH_PATTERN = /^0x[0-9a-f]{64}$/i
+const RATE_LIMIT_HEADER_NAMES = [
+  'RateLimit-Org-Second-Limit',
+  'RateLimit-Org-Second-Remaining',
+  'RateLimit-Org-Second-Reset',
+  'RateLimit-Org-Day-Limit',
+  'RateLimit-Org-Day-Remaining',
+  'RateLimit-Org-Day-Reset',
+  'RateLimit-Org-Month-Limit',
+  'RateLimit-Org-Month-Remaining',
+  'RateLimit-Org-Month-Reset',
+  'RateLimit-FreeOrgIP-Limit',
+  'RateLimit-FreeOrgIP-Remaining',
+  'RateLimit-FreeOrgIP-Reset',
+  'Retry-After',
+  'RateLimit-Org-Tier',
+] as const
+type RateLimitHeaderName = typeof RATE_LIMIT_HEADER_NAMES[number]
+type RateLimitHeaderValues = Partial<Record<RateLimitHeaderName, string>>
 
 export interface ZerionTransactionsPage {
   transactionHashes: string[]
@@ -46,11 +64,23 @@ function queryValue(
   return typeof value === 'string' ? value : undefined
 }
 
-function sanitizedStatusText(statusText: string, apiKey: string): string {
+function sanitizedStatusText(
+  statusText: string,
+  apiKey: string,
+  sensitiveValues: readonly (string | undefined)[],
+): string {
   let message = statusText
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/[^\x20-\x7e]/g, '?')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[redacted]')
     .replace(/0x[0-9a-f]{8,}/gi, '[redacted]')
+
+  for (const sensitiveValue of sensitiveValues) {
+    const trimmedValue = sensitiveValue?.trim()
+    if (trimmedValue) {
+      message = message.split(trimmedValue).join('[redacted]')
+    }
+  }
 
   const trimmedApiKey = apiKey.trim()
   if (trimmedApiKey) {
@@ -68,17 +98,89 @@ function fetchExceptionName(error: unknown): string {
   return /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(name) ? name : 'Error'
 }
 
+function sanitizedRateLimitHeaderValue(
+  name: RateLimitHeaderName,
+  rawValue: string,
+  sensitiveValues: readonly (string | undefined)[],
+): string | undefined {
+  const value = rawValue.trim()
+  const normalizedValue = value.toLowerCase()
+  const containsSensitiveValue = sensitiveValues.some((sensitiveValue) => {
+    const normalizedSensitiveValue = sensitiveValue?.trim().toLowerCase()
+    return Boolean(
+      normalizedSensitiveValue
+      && (
+        normalizedValue.includes(normalizedSensitiveValue)
+        || (
+          name === 'RateLimit-Org-Tier'
+          && normalizedSensitiveValue.includes(normalizedValue)
+        )
+      ),
+    )
+  })
+  if (
+    !value
+    || value.length > 64
+    || containsSensitiveValue
+  ) {
+    return undefined
+  }
+
+  if (name === 'Retry-After') {
+    if (/^\d{1,10}(?:\.\d{1,3})?$/.test(value)) return value
+
+    const retryDate = new Date(value)
+    if (
+      Number.isNaN(retryDate.getTime())
+      || retryDate.toUTCString() !== value
+    ) {
+      return undefined
+    }
+    return retryDate.toISOString()
+  }
+
+  if (name === 'RateLimit-Org-Tier') {
+    if (
+      !/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(value)
+      || /^(?:basic|bearer|token|secret|authorization|api[-_]?key)$/i.test(value)
+      || /0x[0-9a-f]{8,}/i.test(value)
+    ) {
+      return undefined
+    }
+    return value
+  }
+
+  return /^\d{1,12}(?:\.\d{1,6})?$/.test(value) ? value : undefined
+}
+
+function rateLimitHeaderValues(
+  headers: Headers,
+  sensitiveValues: readonly (string | undefined)[],
+): RateLimitHeaderValues {
+  const values: RateLimitHeaderValues = {}
+  for (const name of RATE_LIMIT_HEADER_NAMES) {
+    const rawValue = headers.get(name)
+    if (rawValue === null) continue
+
+    const value = sanitizedRateLimitHeaderValue(name, rawValue, sensitiveValues)
+    if (value !== undefined) values[name] = value
+  }
+  return values
+}
+
 function logUpstreamFailure(
   responseReceived: boolean,
   statusCode: number | null,
   outcome: 'fetch-failed' | 'non-2xx',
   detail: string,
+  rateLimitHeaders: RateLimitHeaderValues = {},
 ): void {
   console.warn('[zerion-transactions] upstream request diagnostic', {
     upstreamResponseReceived: responseReceived,
     statusCode,
     outcome,
     detail,
+    ...rateLimitHeaders,
   })
 }
 
@@ -179,7 +281,17 @@ export async function fetchZerionTransactionsPage(
       true,
       response.status,
       'non-2xx',
-      sanitizedStatusText(response.statusText, apiKey),
+      sanitizedStatusText(response.statusText, apiKey, [
+        address,
+        contractAddress,
+        cursor,
+      ]),
+      rateLimitHeaderValues(response.headers, [
+        apiKey,
+        address,
+        contractAddress,
+        cursor,
+      ]),
     )
     throw new ZerionTransactionsApiError(502, 'Zerion transaction discovery failed.')
   }
