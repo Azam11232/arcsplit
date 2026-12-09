@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { isAddress } from 'viem'
-import { ARCSPLIT_MAINNET_ANALYTICS_ADDRESS } from '../src/utils/arcsplitMainnetAddress'
+import { ARCSPLIT_MAINNET_ANALYTICS_ADDRESS } from '../src/utils/arcsplitMainnetAddress.js'
 
 const ZERION_API_ORIGIN = 'https://api.zerion.io'
 const ZERION_PAGE_SIZE = '100'
