@@ -4,6 +4,11 @@ import { ARCSPLIT_MAINNET_ANALYTICS_ADDRESS } from '../src/utils/arcsplitMainnet
 
 const ZERION_API_ORIGIN = 'https://api.zerion.io'
 const ZERION_PAGE_SIZE = '100'
+const ZERION_PAGE_CACHE_TTL_MS = 60_000
+const ZERION_PAGE_STALE_TTL_MS = 15 * 60_000
+const ZERION_PAGE_CACHE_MAX_ENTRIES = 256
+const ZERION_SHARED_CACHE_CONTROL =
+  'public, s-maxage=30, stale-while-revalidate=120, stale-if-error=300'
 const HASH_PATTERN = /^0x[0-9a-f]{64}$/i
 const RATE_LIMIT_HEADER_NAMES = [
   'RateLimit-Org-Second-Limit',
@@ -54,6 +59,21 @@ export class ZerionTransactionsApiError extends Error {
     this.name = 'ZerionTransactionsApiError'
   }
 }
+
+interface CachedZerionPage {
+  page: ZerionTransactionsPage
+  cachedAt: number
+}
+
+interface ZerionPageLoad {
+  page: ZerionTransactionsPage
+  stale: boolean
+}
+
+const zerionPageCache = new Map<string, CachedZerionPage>()
+const zerionPageInFlight = new Map<string, Promise<ZerionPageLoad>>()
+const fetcherCacheIds = new WeakMap<ZerionFetcher, number>()
+let nextFetcherCacheId = 0
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -368,6 +388,91 @@ export async function fetchZerionTransactionsPage(
   }
 }
 
+function zerionPageCacheKey(
+  address: string,
+  contractAddress: string,
+  checkpoint: string | undefined,
+  cursor: string | undefined,
+  fetcher: ZerionFetcher,
+): string {
+  let fetcherId = fetcherCacheIds.get(fetcher)
+  if (fetcherId === undefined) {
+    fetcherId = nextFetcherCacheId
+    nextFetcherCacheId += 1
+    fetcherCacheIds.set(fetcher, fetcherId)
+  }
+  return JSON.stringify([
+    fetcherId,
+    address.toLowerCase(),
+    contractAddress.toLowerCase(),
+    checkpoint?.toLowerCase() ?? null,
+    cursor ?? null,
+  ])
+}
+
+function storeZerionPage(key: string, page: ZerionTransactionsPage): void {
+  zerionPageCache.delete(key)
+  zerionPageCache.set(key, { page, cachedAt: Date.now() })
+  while (zerionPageCache.size > ZERION_PAGE_CACHE_MAX_ENTRIES) {
+    const oldestKey = zerionPageCache.keys().next().value
+    if (oldestKey === undefined) break
+    zerionPageCache.delete(oldestKey)
+  }
+}
+
+async function loadZerionPage(
+  address: string,
+  contractAddress: string,
+  checkpoint: string | undefined,
+  cursor: string | undefined,
+  apiKey: string | undefined,
+  fetcher: ZerionFetcher,
+): Promise<ZerionPageLoad> {
+  const key = zerionPageCacheKey(address, contractAddress, checkpoint, cursor, fetcher)
+  const cached = zerionPageCache.get(key)
+  const age = cached ? Date.now() - cached.cachedAt : undefined
+  if (cached && age !== undefined && age <= ZERION_PAGE_CACHE_TTL_MS) {
+    zerionPageCache.delete(key)
+    zerionPageCache.set(key, cached)
+    return { page: cached.page, stale: false }
+  }
+
+  const existing = zerionPageInFlight.get(key)
+  if (existing) return existing
+
+  const pending = (async (): Promise<ZerionPageLoad> => {
+    try {
+      const page = await fetchZerionTransactionsPage(
+        address,
+        contractAddress,
+        checkpoint,
+        cursor,
+        apiKey,
+        fetcher,
+      )
+      storeZerionPage(key, page)
+      return { page, stale: false }
+    } catch (error) {
+      if (
+        error instanceof ZerionTransactionsApiError
+        && error.statusCode === 429
+        && cached
+        && age !== undefined
+        && age <= ZERION_PAGE_STALE_TTL_MS
+      ) {
+        return { page: cached.page, stale: true }
+      }
+      throw error
+    }
+  })()
+  zerionPageInFlight.set(key, pending)
+  try {
+    return await pending
+  } finally {
+    if (zerionPageInFlight.get(key) === pending) zerionPageInFlight.delete(key)
+  }
+}
+
 export async function handleZerionTransactions(
   request: ZerionApiRequest,
   response: ZerionApiResponse,
@@ -402,7 +507,7 @@ export async function handleZerionTransactions(
   }
 
   try {
-    const page = await fetchZerionTransactionsPage(
+    const { page, stale } = await loadZerionPage(
       address,
       contractAddress,
       checkpoint,
@@ -410,12 +515,18 @@ export async function handleZerionTransactions(
       apiKey,
       fetcher,
     )
+    response.setHeader?.(
+      'Cache-Control',
+      stale ? 'no-store' : ZERION_SHARED_CACHE_CONTROL,
+    )
+    if (stale) response.setHeader?.('X-ArcSplit-Data-Source', 'stale-cache')
     response.status(200).json(page)
   } catch (error) {
     const statusCode = error instanceof ZerionTransactionsApiError ? error.statusCode : 502
     const message = error instanceof ZerionTransactionsApiError
       ? error.message
       : 'Zerion transaction discovery failed.'
+    response.setHeader?.('Cache-Control', 'no-store')
     if (error instanceof ZerionTransactionsApiError && error.statusCode === 429) {
       if (error.retryAfter) response.setHeader?.('Retry-After', error.retryAfter)
       if (error.secondReset) {
