@@ -74,6 +74,7 @@ function createApiResponse() {
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
+  vi.useRealTimers()
 })
 
 describe('Zerion transaction discovery API', () => {
@@ -442,12 +443,79 @@ describe('Zerion transaction discovery API', () => {
     expect(result.statusCode).toBe(429)
     expect(result.body).toEqual({ error: 'Zerion transaction discovery failed.' })
     expect(result.headers).toEqual({
+      'Cache-Control': 'no-store',
       'Retry-After': '2',
       'RateLimit-Org-Second-Reset': '1',
     })
     expect(JSON.stringify(result.body)).not.toContain(apiKey)
     expect(JSON.stringify(result.headers)).not.toContain('private-upstream-value')
     expect(warn).toHaveBeenCalledOnce()
+  })
+
+  it('coalesces concurrent identical requests and caches successful pages', async () => {
+    const cacheWallet = '0xabababababababababababababababababababab'
+    let releaseFetch: (() => void) | undefined
+    const fetchGate = new Promise<void>((resolve) => { releaseFetch = resolve })
+    const fetcher: typeof fetch = vi.fn(async () => {
+      await fetchGate
+      return jsonResponse(zerionPage([transaction(firstHash, cacheWallet)], null))
+    })
+    const request = {
+      method: 'GET',
+      query: {
+        address: cacheWallet,
+        contract: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      },
+    }
+    const first = createApiResponse()
+    const second = createApiResponse()
+    const firstCall = handleZerionTransactions(request, first.response, apiKey, fetcher)
+    const secondCall = handleZerionTransactions(request, second.response, apiKey, fetcher)
+
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledOnce())
+    releaseFetch?.()
+    await Promise.all([firstCall, secondCall])
+
+    expect(first.statusCode).toBe(200)
+    expect(second.statusCode).toBe(200)
+    expect(first.body).toEqual(second.body)
+    expect(first.headers['Cache-Control']).toContain('s-maxage=30')
+
+    const cached = createApiResponse()
+    await handleZerionTransactions(request, cached.response, apiKey, fetcher)
+    expect(cached.body).toEqual(first.body)
+    expect(fetcher).toHaveBeenCalledOnce()
+  })
+
+  it('serves a bounded stale page when Zerion rate-limits a refresh', async () => {
+    vi.useFakeTimers()
+    const cacheWallet = '0xacacacacacacacacacacacacacacacacacacacac'
+    const fetcher: typeof fetch = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(zerionPage([transaction(firstHash, cacheWallet)], null)))
+      .mockResolvedValueOnce(new Response('{}', {
+        status: 429,
+        statusText: 'Too Many Requests',
+        headers: { 'Retry-After': '2' },
+      }))
+    const request = {
+      method: 'GET',
+      query: {
+        address: cacheWallet,
+        contract: ARCSPLIT_MAINNET_ANALYTICS_ADDRESS,
+      },
+    }
+    const initial = createApiResponse()
+    await handleZerionTransactions(request, initial.response, apiKey, fetcher)
+    await vi.advanceTimersByTimeAsync(60_001)
+
+    const limited = createApiResponse()
+    await handleZerionTransactions(request, limited.response, apiKey, fetcher)
+
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(limited.statusCode).toBe(200)
+    expect(limited.body).toEqual(initial.body)
+    expect(limited.headers['X-ArcSplit-Data-Source']).toBe('stale-cache')
+    expect(limited.headers['Cache-Control']).toBe('no-store')
   })
 
   it('logs only the exception name for production fetch failures', async () => {

@@ -1080,17 +1080,32 @@ function AnalyticsSyncControls({
   isSyncing,
   progress,
   refresh,
+  lastSyncedAt,
+  hasSnapshot = false,
+  syncError = false,
 }: {
   isSyncing: boolean
   progress?: OnchainScanProgress
   refresh: () => void
+  lastSyncedAt?: number
+  hasSnapshot?: boolean
+  syncError?: boolean
 }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2">
       {isSyncing ? (
         <p role="status" aria-live="polite" aria-busy="true" className="inline-flex min-h-9 items-center gap-2 text-xs font-medium" style={{ color: 'var(--muted)' }}>
           <LoaderCircle className="h-4 w-4 animate-spin" style={{ color: 'var(--accent-hover)' }} aria-hidden="true" />
-          {progress ? analyticsSyncLabel(progress) : 'Updating Arc activity…'}
+          {hasSnapshot
+            ? 'Checking for new activity'
+            : progress ? analyticsSyncLabel(progress) : 'Updating Arc activity…'}
+        </p>
+      ) : lastSyncedAt ? (
+        <p role="status" className="inline-flex min-h-9 items-center text-xs" style={{ color: 'var(--muted)' }}>
+          {syncError ? 'Last verified' : 'Up to date'} · {new Date(lastSyncedAt).toLocaleString(undefined, {
+            dateStyle: 'medium',
+            timeStyle: 'short',
+          })}
         </p>
       ) : <span aria-hidden="true" />}
       <button
@@ -1220,6 +1235,17 @@ function AnalyticsSyncFailure({
   )
 }
 
+function analyticsFailureNotice(message: string, showingCachedData = false): string {
+  if (/rate limit|too many requests/i.test(message)) {
+    return showingCachedData
+      ? 'Analytics is temporarily rate limited. Showing your last verified data.'
+      : 'Analytics is temporarily rate limited. Please try again shortly.'
+  }
+  return showingCachedData
+    ? "We couldn't update your activity right now. Showing your last verified data."
+    : "We couldn't update your activity right now. Please try again to load confirmed activity."
+}
+
 function AnalyticsError({ message, retry, children }: {
   message: string
   retry: () => void
@@ -1228,8 +1254,7 @@ function AnalyticsError({ message, retry, children }: {
   return (
     <div className="space-y-3">
       <AnalyticsSyncFailure
-        message="We couldn't update your activity right now. Please try again to load confirmed activity."
-        details={message}
+        message={analyticsFailureNotice(message)}
         retry={retry}
       />
       {children}
@@ -1513,6 +1538,10 @@ export function AnalyticsScreen({ openedAt }: { openedAt?: number }) {
             isSyncing={onchainState.status === 'partial' && onchainState.isScanning}
             progress={onchainState.status === 'partial' ? onchainState.progress : undefined}
             refresh={refresh}
+            lastSyncedAt={onchainState.lastSyncedAt}
+            hasSnapshot
+            syncError={onchainState.status === 'partial'
+              && (onchainState.syncError || !onchainState.isScanning)}
           />
           {onchainState.status === 'partial' && (
             <>
@@ -1523,13 +1552,9 @@ export function AnalyticsScreen({ openedAt }: { openedAt?: number }) {
                     : 'Some contract data could not be updated. Verified activity from successful contracts remains available.'}
                   retry={retry}
                 />
-              ) : onchainState.isScanning && !onchainState.syncError ? (
-                <p className="text-xs" style={{ color: 'var(--muted)' }}>
-                  Showing confirmed activity while the rest updates.
-                </p>
               ) : onchainState.syncError ? (
                 <AnalyticsSyncFailure
-                  message="We couldn't update your activity right now. Showing your last verified data."
+                  message={analyticsFailureNotice(onchainState.warning, true)}
                   retry={retry}
                 />
               ) : null}

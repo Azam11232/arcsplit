@@ -99,6 +99,18 @@ export interface OnchainDistributionRecord {
   recipients: Array<{ address: Address; amountRaw: string }>
   status: 'success'
   verificationStatus: 'receipt-verified' | 'unverified'
+  verificationEvidence?: OnchainVerificationEvidence
+}
+
+interface OnchainVerificationEvidence {
+  receiptStatus: 'success' | 'reverted'
+  transactionHash: Hash
+  blockNumber: string
+  blockHash: Hash
+  from?: Address
+  to: Address | null
+  blockTimestamp: string
+  logs: ReceiptLog[]
 }
 
 export interface OnchainScanProgress {
@@ -115,6 +127,9 @@ export interface OnchainScanResult {
   records: OnchainDistributionRecord[]
   discoveryCheckpoint?: Hash
   discoveryComplete?: boolean
+  verifiedTransactionHashes?: Hash[]
+  lastSyncedAt?: number
+  syncWarning?: string
   unverifiedReceipts?: Array<{
     txHash: Hash
     blockNumber: bigint
@@ -154,6 +169,8 @@ interface WalletScanCache {
   scannedThroughHash?: Hash
   discoveryCheckpoint?: Hash
   discoveryComplete?: boolean
+  verifiedTransactionHashes?: Hash[]
+  lastSyncedAt?: number
   adaptiveBlockRange: bigint
   records: OnchainDistributionRecord[]
   pendingRecords: OnchainDistributionRecord[]
@@ -169,6 +186,7 @@ interface ReceiptRetryState {
 export interface OnchainCacheReadResult {
   snapshot?: OnchainScanResult
   warning?: string
+  verified?: boolean
   receiptRetryStates?: Map<string, ReceiptRetryState>
 }
 
@@ -275,6 +293,55 @@ function cacheKey(options: Pick<OnchainScanOptions, 'chainId' | 'contractAddress
   return `${CACHE_PREFIX}:v${CACHE_VERSION}:${options.chainId}:${normalizedAddress(options.contractAddress)}:${normalizedAddress(options.payer)}`
 }
 
+function parseVerificationEvidence(value: unknown): OnchainVerificationEvidence | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const evidence = value as Record<string, unknown>
+  if (
+    (evidence.receiptStatus !== 'success' && evidence.receiptStatus !== 'reverted')
+    || !isHash(evidence.transactionHash)
+    || !isDecimal(evidence.blockNumber)
+    || !isHash(evidence.blockHash)
+    || !isDecimal(evidence.blockTimestamp)
+    || (evidence.from !== undefined && (typeof evidence.from !== 'string' || !isAddress(evidence.from)))
+    || (evidence.to !== null && (typeof evidence.to !== 'string' || !isAddress(evidence.to)))
+    || !Array.isArray(evidence.logs)
+  ) return undefined
+
+  const logs: ReceiptLog[] = []
+  for (const value of evidence.logs) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+    const log = value as Record<string, unknown>
+    if (
+      typeof log.address !== 'string'
+      || !isAddress(log.address)
+      || typeof log.data !== 'string'
+      || !/^0x(?:[0-9a-f]{2})*$/i.test(log.data)
+      || typeof log.logIndex !== 'number'
+      || !Number.isSafeInteger(log.logIndex)
+      || log.logIndex < 0
+      || !Array.isArray(log.topics)
+      || !log.topics.every(isHash)
+    ) return undefined
+    logs.push({
+      address: getAddress(log.address),
+      data: log.data as Hex,
+      logIndex: log.logIndex,
+      topics: log.topics as Hex[],
+    })
+  }
+
+  return {
+    receiptStatus: evidence.receiptStatus,
+    transactionHash: evidence.transactionHash,
+    blockNumber: evidence.blockNumber,
+    blockHash: evidence.blockHash,
+    ...(evidence.from === undefined ? {} : { from: getAddress(evidence.from as string) }),
+    to: evidence.to === null ? null : getAddress(evidence.to as string),
+    blockTimestamp: evidence.blockTimestamp,
+    logs,
+  }
+}
+
 function browserStorage(): Storage | undefined {
   try {
     return typeof globalThis.localStorage === 'undefined' ? undefined : globalThis.localStorage
@@ -288,6 +355,7 @@ function validateCachedRecord(
   context: Pick<OnchainScanOptions, 'chainId' | 'contractAddress' | 'networkName' | 'payer'>,
   deploymentBlock: bigint,
   scannedThroughBlock: bigint,
+  verifyEvidence: boolean,
 ): OnchainDistributionRecord | undefined {
   if (!value || typeof value !== 'object') return undefined
   const record = value as Record<string, unknown>
@@ -343,7 +411,7 @@ function validateCachedRecord(
   const id = `${context.chainId}:${txHash.toLowerCase()}:${record.logIndex}`
   if (record.id !== id) return undefined
 
-  return {
+  const cachedRecord: OnchainDistributionRecord = {
     id,
     chainId: context.chainId,
     contractAddress: getAddress(context.contractAddress),
@@ -358,6 +426,42 @@ function validateCachedRecord(
     recipients,
     status: 'success',
     verificationStatus: 'unverified',
+  }
+  if (!verifyEvidence || !Object.prototype.hasOwnProperty.call(record, 'verificationEvidence')) {
+    return cachedRecord
+  }
+
+  const evidence = parseVerificationEvidence(record.verificationEvidence)
+  if (!evidence) return undefined
+  const receipt: ReceiptForVerification = {
+    transactionHash: evidence.transactionHash,
+    blockNumber: BigInt(evidence.blockNumber),
+    blockHash: evidence.blockHash,
+    status: evidence.receiptStatus,
+    ...(evidence.from === undefined ? {} : { from: evidence.from }),
+    to: evidence.to,
+    logs: evidence.logs,
+  }
+  const event = evidence.logs.find((log) =>
+    log.logIndex === cachedRecord.logIndex
+    && normalizedAddress(log.address) === normalizedAddress(context.contractAddress)
+    && log.topics[0]?.toLowerCase() === distributedTopic.toLowerCase(),
+  )
+  if (!event) return undefined
+
+  try {
+    const verified = verifyDistributionReceipt(
+      eventLogFromReceipt(event, receipt),
+      receipt,
+      { timestamp: BigInt(evidence.blockTimestamp), hash: evidence.blockHash },
+      context.payer,
+      context,
+    )
+    return verified.id === cachedRecord.id && cachedRecordMatches(cachedRecord, verified)
+      ? verified
+      : undefined
+  } catch {
+    return undefined
   }
 }
 
@@ -558,18 +662,39 @@ export function readOnchainScanCache(
     const storedBlockRange = isDecimal(envelope.adaptiveBlockRange)
       ? BigInt(envelope.adaptiveBlockRange)
       : INITIAL_LOG_BLOCK_RANGE
-    const adaptiveBlockRange = storedBlockRange >= 1n && storedBlockRange <= MAX_LOG_BLOCK_RANGE
-      ? storedBlockRange
-      : INITIAL_LOG_BLOCK_RANGE
+    const adaptiveBlockRange = storedBlockRange < 1n
+      ? INITIAL_LOG_BLOCK_RANGE
+      : storedBlockRange > MAX_LOG_BLOCK_RANGE
+        ? MAX_LOG_BLOCK_RANGE
+        : storedBlockRange
 
     const records: OnchainDistributionRecord[] = []
     const recordIds = new Set<string>()
     for (const item of envelope.records) {
-      const record = validateCachedRecord(item, options, deploymentBlock, scannedThroughBlock)
+      const record = validateCachedRecord(
+        item,
+        options,
+        deploymentBlock,
+        scannedThroughBlock,
+        envelope.verificationVersion === 1,
+      )
       if (!record || recordIds.has(record.id)) throw new Error('Invalid cached distribution record.')
       recordIds.add(record.id)
       records.push(record)
     }
+    const storedVerifiedHashes = envelope.verifiedTransactionHashes ?? []
+    if (
+      !Array.isArray(storedVerifiedHashes)
+      || !storedVerifiedHashes.every(isHash)
+    ) throw new Error('Invalid cached transaction verification checkpoint.')
+    const verifiedTransactionHashes = [...new Map(
+      storedVerifiedHashes.map((hash) => [hash.toLowerCase(), hash]),
+    ).values()]
+    const lastSyncedAt = typeof envelope.lastSyncedAt === 'number'
+      && Number.isSafeInteger(envelope.lastSyncedAt)
+      && envelope.lastSyncedAt > 0
+      ? envelope.lastSyncedAt
+      : undefined
     const storedPendingReceipts = envelope.pendingReceipts ?? []
     if (!Array.isArray(storedPendingReceipts)) throw new Error('Invalid cached receipt retry list.')
     const pendingReceipts = storedPendingReceipts.map((item) =>
@@ -584,6 +709,8 @@ export function readOnchainScanCache(
     return {
       snapshot: {
         records,
+        ...(verifiedTransactionHashes.length === 0 ? {} : { verifiedTransactionHashes }),
+        ...(lastSyncedAt === undefined ? {} : { lastSyncedAt }),
         ...(validPendingReceipts.length === 0
           ? {}
           : {
@@ -604,6 +731,7 @@ export function readOnchainScanCache(
           ...(scannedThroughHash === undefined ? {} : { scannedThroughHash }),
         },
       },
+      verified: envelope.verificationVersion === 1,
       receiptRetryStates,
       ...(deploymentTimestamp !== undefined && validDeploymentTimestamp === undefined
         ? { warning: 'The cached contract start date was invalid and will be re-derived during scanning.' }
@@ -630,6 +758,10 @@ export function readLiveOnchainScanCache(
   return {
     snapshot: {
       records: cached.records,
+      ...(cached.verifiedTransactionHashes === undefined
+        ? {}
+        : { verifiedTransactionHashes: cached.verifiedTransactionHashes }),
+      ...(cached.lastSyncedAt === undefined ? {} : { lastSyncedAt: cached.lastSyncedAt }),
       ...(cached.pendingRecords.length === 0 && cached.pendingReceipts.length === 0
         ? {}
         : {
@@ -674,6 +806,7 @@ function persistOnchainScanCache(
   const { deploymentBlock, scannedThroughBlock, scannedThroughHash } = snapshot.coverage
   const discoveryComplete = options.chainId === ARC_MAINNET_CHAIN_ID
     && snapshot.discoveryComplete === true
+  const lastSyncedAt = snapshot.lastSyncedAt
   if (!scannedThroughHash && !discoveryComplete) {
     return 'The scan checkpoint has no verified block hash and was not cached.'
   }
@@ -681,6 +814,7 @@ function persistOnchainScanCache(
   try {
     storage.setItem(cacheKey(options), JSON.stringify({
       version: CACHE_VERSION,
+      verificationVersion: 1,
       complete: true,
       chainId: options.chainId,
       contractAddress: normalizedAddress(options.contractAddress),
@@ -700,6 +834,10 @@ function persistOnchainScanCache(
         }
         : {}),
       adaptiveBlockRange: (snapshot.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE).toString(),
+      ...(snapshot.verifiedTransactionHashes === undefined
+        ? {}
+        : { verifiedTransactionHashes: snapshot.verifiedTransactionHashes }),
+      ...(lastSyncedAt === undefined ? {} : { lastSyncedAt }),
       records: snapshot.records.map((record) => ({
         ...record,
         blockNumber: record.blockNumber.toString(),
@@ -1201,7 +1339,6 @@ async function requestWithRetry<T>(
   diagnostics?: RpcDiagnosticContext,
 ): Promise<T> {
   return withRpcRequestLimit(async (contended) => {
-    let lastError: unknown
     const logThrottle = diagnostics?.method === 'eth_getLogs'
       ? logRpcThrottles.get(diagnostics.endpointKey ?? 'default')
         ?? { retryAt: 0, nextRequestAt: 0, consecutiveRateLimits: 0 }
@@ -1228,7 +1365,6 @@ async function requestWithRetry<T>(
         }
         return result
       } catch (error) {
-        lastError = error
         if (diagnostics) logRpcDiagnostic(diagnostics, attempt, Date.now() - startedAt, error, true)
         const rangeLimited = isRangeLimitError(error)
         const rateLimited = isRateLimitError(error)
@@ -1256,7 +1392,7 @@ async function requestWithRetry<T>(
         if (attempt === RPC_MAX_ATTEMPTS || !isTransientRpcError(error)) {
           if (rateLimited) {
             throw new RpcRateLimitError(
-              errorText(error),
+              'The Arc RPC is temporarily rate limited. Please try again shortly.',
               Math.max(
                 rpcCooldownUntil,
                 logThrottle?.retryAt ?? 0,
@@ -1264,13 +1400,14 @@ async function requestWithRetry<T>(
               ),
             )
           }
-          throw error
+          if (error instanceof TransactionReceiptNotFoundError) throw error
+          throw new Error(`${operation} failed.`)
         }
         const delay = retryDelay ?? retryDelayMilliseconds(error, attempt)
         if (delay === undefined) {
           if (rateLimited) {
             throw new RpcRateLimitError(
-              errorText(error),
+              'The Arc RPC is temporarily rate limited. Please try again shortly.',
               Math.max(
                 rpcCooldownUntil,
                 logThrottle?.retryAt ?? 0,
@@ -1278,14 +1415,15 @@ async function requestWithRetry<T>(
               ),
             )
           }
-          throw error
+          if (error instanceof TransactionReceiptNotFoundError) throw error
+          throw new Error(`${operation} failed.`)
         }
         await new Promise((resolve) => setTimeout(resolve, delay))
       } finally {
         if (timeout !== undefined) clearTimeout(timeout)
       }
     }
-    throw lastError
+    throw new Error(`${operation} failed.`)
   })
 }
 
@@ -1489,6 +1627,21 @@ export function verifyDistributionReceipt(
     recipients,
     status: 'success',
     verificationStatus: 'receipt-verified',
+    verificationEvidence: {
+      receiptStatus: receipt.status,
+      transactionHash: receipt.transactionHash,
+      blockNumber: receipt.blockNumber.toString(),
+      blockHash: receipt.blockHash,
+      ...(receipt.from === undefined ? {} : { from: receipt.from }),
+      to: receipt.to,
+      blockTimestamp: block.timestamp.toString(),
+      logs: receipt.logs.map((log) => ({
+        address: log.address,
+        data: log.data,
+        logIndex: log.logIndex,
+        topics: [...log.topics],
+      })),
+    },
   })
 }
 
@@ -1936,6 +2089,7 @@ interface MainnetDiscoveryPage {
   transactionHashes: string[]
   checkpoint: string | null
   nextCursor: string | null
+  stale: boolean
 }
 
 const zerionRequestScheduler = createZerionRequestScheduler<MainnetDiscoveryPage>()
@@ -2016,6 +2170,7 @@ async function fetchMainnetDiscoveryPage(
       transactionHashes: page.transactionHashes,
       checkpoint: page.checkpoint,
       nextCursor,
+      stale: response.headers.get('X-ArcSplit-Data-Source') === 'stale-cache',
     }
   })
 }
@@ -2023,9 +2178,10 @@ async function fetchMainnetDiscoveryPage(
 async function discoverMainnetTransactions(
   payer: Address,
   previous: WalletScanCache | undefined,
-): Promise<{ transactionHashes: Hash[]; checkpoint?: Hash }> {
+): Promise<{ transactionHashes: Hash[]; checkpoint?: Hash; syncWarning?: string }> {
   const discovered = new Set<string>()
   const seenCursors = new Set<string>()
+  let usedStalePage = false
   const priorCheckpoint = previous?.discoveryComplete
     ? previous.discoveryCheckpoint
     : undefined
@@ -2035,6 +2191,7 @@ async function discoverMainnetTransactions(
 
   while (pageCount < ZERION_MAX_PAGES_PER_SCAN) {
     const page = await fetchMainnetDiscoveryPage(payer, priorCheckpoint, cursor)
+    usedStalePage ||= page.stale
     pageCount += 1
     if (pageCount === 1 && page.checkpoint) checkpoint = page.checkpoint as Hash
     for (const hash of page.transactionHashes) discovered.add(hash.toLowerCase())
@@ -2054,6 +2211,9 @@ async function discoverMainnetTransactions(
   return {
     transactionHashes: [...discovered] as Hash[],
     ...(checkpoint === undefined ? {} : { checkpoint }),
+    ...(usedStalePage
+      ? { syncWarning: 'Zerion is temporarily rate limited. Showing cached discovery data.' }
+      : {}),
   }
 }
 
@@ -2163,6 +2323,12 @@ async function performMainnetDiscoveryScan(
         ? {}
         : { discoveryCheckpoint: persistedSnapshot.discoveryCheckpoint }),
       discoveryComplete: persistedSnapshot.discoveryComplete === true,
+      ...(persistedSnapshot.verifiedTransactionHashes === undefined
+        ? {}
+        : { verifiedTransactionHashes: persistedSnapshot.verifiedTransactionHashes }),
+      ...(persistedSnapshot.lastSyncedAt === undefined
+        ? {}
+        : { lastSyncedAt: persistedSnapshot.lastSyncedAt }),
       adaptiveBlockRange: persistedSnapshot.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE,
       records: persistedSnapshot.records,
       pendingRecords: [],
@@ -2184,14 +2350,20 @@ async function performMainnetDiscoveryScan(
   })
 
   if (previous && !memoryCache) {
+    const alreadyVerified = previous.records.filter(
+      (record) => record.verificationStatus === 'receipt-verified',
+    )
+    const recordsToRevalidate = previous.records.filter(
+      (record) => record.verificationStatus !== 'receipt-verified',
+    )
     const revalidated = await revalidateCachedRecords(
       client,
-      previous.records,
+      recordsToRevalidate,
       options,
       receiptRetryStates,
       onProgress,
     )
-    verifiedRecords = revalidated.records
+    verifiedRecords = [...alreadyVerified, ...revalidated.records]
     pendingRecords = revalidated.pendingRecords
     unverifiedReceipts.push(...revalidated.unverifiedReceipts)
   }
@@ -2210,10 +2382,62 @@ async function performMainnetDiscoveryScan(
   }
 
   const recordsById = new Map(verifiedRecords.map((record) => [record.id, record]))
-  const knownTransactionHashes = new Set(verifiedRecords.map((record) => record.txHash.toLowerCase()))
-  const discovery = await discoverMainnetTransactions(payer, previous)
+  const knownTransactionHashes = new Set([
+    ...verifiedRecords.map((record) => record.txHash.toLowerCase()),
+    ...(previous?.verifiedTransactionHashes ?? []).map((hash) => hash.toLowerCase()),
+  ])
+  let discovery: Awaited<ReturnType<typeof discoverMainnetTransactions>>
+  try {
+    discovery = await discoverMainnetTransactions(payer, previous)
+  } catch (error) {
+    if (!(error instanceof ZerionRateLimitError) || previous?.discoveryComplete !== true) {
+      throw error
+    }
+
+    const records = [...recordsById.values()]
+    const fallback: OnchainScanResult = {
+      records,
+      discoveryComplete: true,
+      ...(previous.discoveryCheckpoint === undefined
+        ? {}
+        : { discoveryCheckpoint: previous.discoveryCheckpoint }),
+      ...(previous.verifiedTransactionHashes === undefined
+        ? {}
+        : { verifiedTransactionHashes: previous.verifiedTransactionHashes }),
+      ...(previous.lastSyncedAt === undefined ? {} : { lastSyncedAt: previous.lastSyncedAt }),
+      ...(unverifiedReceipts.length === 0 ? {} : { unverifiedReceipts }),
+      ...(pendingReceipts.length === 0 ? {} : { pendingReceipts }),
+      adaptiveBlockRange: previous.adaptiveBlockRange,
+      syncWarning: 'Zerion is temporarily rate limited. Showing previously verified activity.',
+      coverage: {
+        deploymentBlock: previous.deploymentBlock,
+        ...(previous.deploymentTimestamp === undefined
+          ? {}
+          : { deploymentTimestamp: previous.deploymentTimestamp }),
+        scannedThroughBlock: previous.scannedThroughBlock,
+        ...(previous.scannedThroughHash === undefined
+          ? {}
+          : { scannedThroughHash: previous.scannedThroughHash }),
+      },
+    }
+    const persistWarning = persistOnchainScanCache(options, {
+      ...fallback,
+      records: [...records, ...pendingRecords],
+    }, receiptRetryStates)
+    scanCaches.set(key, {
+      ...previous,
+      records,
+      pendingRecords,
+      pendingReceipts,
+      receiptRetryStates: new Map(receiptRetryStates),
+    })
+    return persistWarning ? { ...fallback, cacheWarning: persistWarning } : fallback
+  }
   const candidateHashes = discovery.transactionHashes.filter((hash) =>
     !knownTransactionHashes.has(hash.toLowerCase()),
+  )
+  const verifiedTransactionHashes = new Map(
+    (previous?.verifiedTransactionHashes ?? []).map((hash) => [hash.toLowerCase(), hash]),
   )
   const receiptRequests: ReceiptRequestCache = new Map()
   const blockRequests: BlockRequestCache = new Map()
@@ -2235,7 +2459,39 @@ async function performMainnetDiscoveryScan(
       blockRequests,
     )
     for (const record of records) recordsById.set(record.id, record)
+    verifiedTransactionHashes.set(hash.toLowerCase(), hash)
     receiptsChecked += 1
+    const checkpointRecords = [...recordsById.values()]
+    const checkpointRecordsToPersist = [...checkpointRecords, ...pendingRecords]
+    const highestCheckpointRecord = checkpointRecordsToPersist.reduce<OnchainDistributionRecord | undefined>(
+      (highest, record) => !highest || record.blockNumber > highest.blockNumber ? record : highest,
+      undefined,
+    )
+    const deploymentBlock = previous?.deploymentBlock ?? 0n
+    const scannedThroughBlock = highestCheckpointRecord
+      && highestCheckpointRecord.blockNumber > deploymentBlock
+      ? highestCheckpointRecord.blockNumber
+      : deploymentBlock
+    const checkpointSnapshot: OnchainScanResult = {
+      records: checkpointRecordsToPersist,
+      discoveryComplete: true,
+      ...(previous?.discoveryCheckpoint === undefined
+        ? {}
+        : { discoveryCheckpoint: previous.discoveryCheckpoint }),
+      verifiedTransactionHashes: [...verifiedTransactionHashes.values()],
+      ...(previous?.lastSyncedAt === undefined ? {} : { lastSyncedAt: previous.lastSyncedAt }),
+      adaptiveBlockRange: previous?.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE,
+      coverage: {
+        deploymentBlock,
+        scannedThroughBlock,
+        ...(highestCheckpointRecord?.blockNumber === scannedThroughBlock
+          ? { scannedThroughHash: highestCheckpointRecord.blockHash }
+          : previous?.scannedThroughHash === undefined
+            ? {}
+            : { scannedThroughHash: previous.scannedThroughHash }),
+      },
+    }
+    persistOnchainScanCache(options, checkpointSnapshot, receiptRetryStates)
     onProgress?.({
       phase: 'verifying',
       blocksScanned: 0n,
@@ -2266,6 +2522,9 @@ async function performMainnetDiscoveryScan(
     records,
     discoveryComplete: true,
     ...(discovery.checkpoint === undefined ? {} : { discoveryCheckpoint: discovery.checkpoint }),
+    verifiedTransactionHashes: [...verifiedTransactionHashes.values()],
+    lastSyncedAt: Date.now(),
+    ...(discovery.syncWarning === undefined ? {} : { syncWarning: discovery.syncWarning }),
     ...(unverifiedReceipts.length === 0 ? {} : { unverifiedReceipts }),
     ...(pendingReceipts.length === 0 ? {} : { pendingReceipts }),
     adaptiveBlockRange: previous?.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE,
@@ -2293,6 +2552,8 @@ async function performMainnetDiscoveryScan(
       ? {}
       : { discoveryCheckpoint: snapshot.discoveryCheckpoint }),
     discoveryComplete: true,
+    verifiedTransactionHashes: snapshot.verifiedTransactionHashes,
+    lastSyncedAt: snapshot.lastSyncedAt,
     adaptiveBlockRange: snapshot.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE,
     records,
     pendingRecords,
@@ -2337,6 +2598,12 @@ async function performOnchainScan(
           : { deploymentTimestamp: persistedSnapshot.coverage.deploymentTimestamp }),
         scannedThroughBlock: persistedSnapshot.coverage.scannedThroughBlock,
         scannedThroughHash: persistedSnapshot.coverage.scannedThroughHash!,
+        ...(persistedSnapshot.lastSyncedAt === undefined
+          ? {}
+          : { lastSyncedAt: persistedSnapshot.lastSyncedAt }),
+        ...(persistedSnapshot.verifiedTransactionHashes === undefined
+          ? {}
+          : { verifiedTransactionHashes: persistedSnapshot.verifiedTransactionHashes }),
         adaptiveBlockRange: persistedSnapshot.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE,
         records: persistedSnapshot.records,
         pendingRecords: [],
@@ -2429,7 +2696,9 @@ async function performOnchainScan(
       ].filter(Boolean).join(' ')
     } else {
       try {
-        const recordsToRevalidate = memoryCache ? pendingRecords : previous.records
+        const recordsToRevalidate = memoryCache
+          ? pendingRecords
+          : previous.records.filter((record) => record.verificationStatus !== 'receipt-verified')
         const dueReceiptCount = new Set(recordsToRevalidate
           .filter((record) => receiptRetryIsDue(receiptRetryStates, record.txHash))
           .map((record) => record.txHash.toLowerCase())).size
@@ -2458,7 +2727,10 @@ async function performOnchainScan(
             ...previous,
             records: memoryCache
               ? [...previous.records, ...revalidated.records]
-              : revalidated.records,
+              : [
+                ...previous.records.filter((record) => record.verificationStatus === 'receipt-verified'),
+                ...revalidated.records,
+              ],
             pendingRecords: revalidated.pendingRecords,
           }
           pendingRecords = revalidated.pendingRecords
@@ -2508,6 +2780,8 @@ async function performOnchainScan(
   let blocksScanned = 0n
   let receiptsChecked = 0
   let adaptiveBlockRange = previous?.adaptiveBlockRange ?? INITIAL_LOG_BLOCK_RANGE
+  if (adaptiveBlockRange > MAX_LOG_BLOCK_RANGE) adaptiveBlockRange = MAX_LOG_BLOCK_RANGE
+  if (adaptiveBlockRange < 1n) adaptiveBlockRange = INITIAL_LOG_BLOCK_RANGE
   const recordsById = new Map<string, OnchainDistributionRecord>(
     (previous?.records ?? []).map((record) => [record.id, record]),
   )
@@ -2526,6 +2800,18 @@ async function performOnchainScan(
     toBlock: bigint,
     onRangeComplete: (range: { fromBlock: bigint; toBlock: bigint; logs: EventLog[] }) => Promise<void>,
   ): Promise<void> => {
+    if (toBlock - fromBlock + 1n > MAX_LOG_BLOCK_RANGE) {
+      let segmentStart = fromBlock
+      while (segmentStart <= toBlock) {
+        const segmentEnd = segmentStart + MAX_LOG_BLOCK_RANGE - 1n < toBlock
+          ? segmentStart + MAX_LOG_BLOCK_RANGE - 1n
+          : toBlock
+        await queryRange(segmentStart, segmentEnd, onRangeComplete)
+        segmentStart = segmentEnd + 1n
+      }
+      return
+    }
+
     let logs: EventLog[]
     try {
       logs = await requestWithRetry('Reading ArcSplit distribution logs', () =>
@@ -2539,7 +2825,7 @@ async function performOnchainScan(
     } catch (error) {
       if (error instanceof RpcRateLimitError) {
         throw new RpcRateLimitError(
-          `Could not scan ArcSplit event logs for blocks ${fromBlock}–${toBlock}. ${error.message}`,
+          error.message,
           error.retryAt,
         )
       }
@@ -2555,7 +2841,7 @@ async function performOnchainScan(
         return
       }
       throw new Error(
-        `Could not scan ArcSplit event logs for blocks ${fromBlock}–${toBlock}. ${errorText(error)}`,
+        `Could not scan ArcSplit event logs for blocks ${fromBlock}–${toBlock}. The Arc RPC could not complete this request.`,
       )
     }
     await onRangeComplete({ fromBlock, toBlock, logs: logs.filter((log) => !log.removed) })
@@ -2688,6 +2974,9 @@ async function performOnchainScan(
     checkpointBlock: bigint,
     checkpointHash: Hash,
   ): void => {
+    const lastSyncedAt = checkpointBlock === latestBlock
+      ? Date.now()
+      : previous?.lastSyncedAt
     const records = [...recordsById.values()].sort((first, second) =>
       first.blockNumber < second.blockNumber
         ? -1
@@ -2706,6 +2995,7 @@ async function performOnchainScan(
       records: persistedRecords,
       ...(pendingReceipts.length === 0 ? {} : { pendingReceipts }),
       adaptiveBlockRange,
+      ...(lastSyncedAt === undefined ? {} : { lastSyncedAt }),
       coverage: {
         deploymentBlock,
         deploymentTimestamp,
@@ -2721,6 +3011,7 @@ async function performOnchainScan(
       scannedThroughBlock: checkpointBlock,
       scannedThroughHash: checkpointHash,
       adaptiveBlockRange,
+      ...(lastSyncedAt === undefined ? {} : { lastSyncedAt }),
       records,
       pendingRecords,
       pendingReceipts,
@@ -2821,6 +3112,7 @@ async function performOnchainScan(
     ...(unverifiedReceipts.length === 0 ? {} : { unverifiedReceipts }),
     ...(pendingReceipts.length === 0 ? {} : { pendingReceipts }),
     adaptiveBlockRange,
+    lastSyncedAt: scanCaches.get(key)?.lastSyncedAt ?? Date.now(),
     coverage: {
       deploymentBlock,
       deploymentTimestamp,

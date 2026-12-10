@@ -28,9 +28,19 @@ Verified timestamps come from Arc block data. Only receipt-verified records cont
 
 Verified records and the transaction-discovery checkpoint are cached per wallet, chain, and contract. A
 normal Mainnet refresh discovers transactions newer than that checkpoint instead of scanning historical
-blocks. Existing v3 verified records remain eligible after receipt revalidation. Arc Testnet retains its
-historical `eth_getLogs` scan and adaptive block-range handling. An incomplete discovery or verification
-operation is reported as an error and does not replace the successful cache checkpoint.
+blocks. Existing v3 verified records remain eligible after receipt revalidation. The legacy Mainnet and
+Arc Testnet deployments use the `eth_getLogs` scanner. An incomplete discovery or verification operation
+is reported as an error and does not replace the successful cache checkpoint.
+Each `eth_getLogs` request is capped at 1,000 blocks, sent through the shared sequential RPC queue, and
+range-limit errors split the scan into smaller ranges without discarding completed checkpoints. RPC
+rate-limit responses use jittered exponential backoff.
+
+The Zerion endpoint caches normalized pages in each warm serverless instance, coalesces identical in-flight
+requests, and can serve a cached page for up to 15 minutes when Zerion returns HTTP 429. Successful pages
+also use short shared-cache headers for identical requests. No Redis or KV store is configured, so these
+measures do not coordinate an organization-wide request limit across function instances or unrelated cache
+keys. When no cached page is available, Analytics keeps the last receipt-verified snapshot when possible and
+shows a temporary rate-limit message rather than replacing it with incomplete data.
 
 Browser history is preserved and deduplicated against verified on-chain transactions by transaction hash.
 Unmatched local records remain visible separately and are excluded from on-chain totals. Reverted calls do

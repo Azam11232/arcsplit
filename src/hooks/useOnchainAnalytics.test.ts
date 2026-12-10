@@ -247,7 +247,7 @@ describe('useOnchainAnalytics', () => {
       if (hook.result.current.state.status === 'partial') {
         expect(hook.result.current.state.isScanning).toBe(false)
         expect(hook.result.current.state.records).toEqual([liveRecord])
-        expect(hook.result.current.state.warning).toContain('Previously verified results are preserved')
+        expect(hook.result.current.state.warning).toContain('Previously verified activity is still shown')
         expect(hook.result.current.state.syncError).toBe(true)
       }
     })
@@ -426,7 +426,7 @@ describe('useOnchainAnalytics', () => {
     if (hook.result.current.state.status === 'partial') {
       expect(hook.result.current.state.isScanning).toBe(true)
       expect(hook.result.current.state.records).toEqual([liveRecord])
-      expect(hook.result.current.state.warning).toContain('RPC rate limit exceeded')
+      expect(hook.result.current.state.warning).toMatch(/temporarily rate limited/i)
     }
 
     if (!releaseScan) throw new Error('Second contract scan did not start.')
@@ -555,7 +555,7 @@ describe('useOnchainAnalytics', () => {
     if (hook.result.current.state.status === 'partial') {
       expect(hook.result.current.state.records).toHaveLength(1)
       expect(hook.result.current.state.warning).toMatch(/Missing successful analytics data/)
-      expect(hook.result.current.state.warning).toMatch(/new contract RPC unavailable/)
+      expect(hook.result.current.state.warning).not.toMatch(/new contract RPC unavailable/)
       expect(hook.result.current.state.contracts.map((contract) => contract.status)).toEqual([
         'verified',
         'failed',
@@ -649,6 +649,43 @@ describe('useOnchainAnalytics', () => {
     }
   })
 
+  it('keeps verified analytics visible with a clear warning when discovery is rate limited', async () => {
+    const record = {
+      id: `5042:${mainnetWallet}:0`,
+      chainId: 5042,
+      contractAddress: mocks.mainnetNetwork.contractAddress,
+      networkName: 'Arc Mainnet',
+      payer: mainnetWallet,
+      txHash: `0x${'a'.repeat(64)}`,
+      blockNumber: 10n,
+      blockHash: `0x${'b'.repeat(64)}`,
+      logIndex: 0,
+      createdAt: 1_760_000_000_000,
+      totalRaw: '1000000',
+      recipients: [],
+      status: 'success',
+      verificationStatus: 'receipt-verified',
+    } as const
+    mocks.scan.mockResolvedValue({
+      records: [record],
+      syncWarning: 'Zerion is temporarily rate limited. Showing previously verified activity.',
+      coverage: { deploymentBlock: 1n, scannedThroughBlock: 20n },
+    })
+
+    const hook = renderHook(() => useOnchainAnalytics(mainnetWallet, 5042))
+
+    await waitFor(() => {
+      expect(hook.result.current.state.status).toBe('partial')
+      if (hook.result.current.state.status === 'partial') {
+        expect(hook.result.current.state.syncError).toBe(true)
+      }
+    })
+    if (hook.result.current.state.status === 'partial') {
+      expect(hook.result.current.state.records).toEqual([record])
+      expect(hook.result.current.state.warning).toMatch(/temporarily rate limited/i)
+    }
+  })
+
   it('preserves a cached snapshot when a background refresh fails transiently', async () => {
     const cachedRecord = {
       id: '5042:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0',
@@ -682,11 +719,62 @@ describe('useOnchainAnalytics', () => {
 
     await waitFor(() => expect(hook.result.current.state.status).toBe('error'))
     if (hook.result.current.state.status === 'error') {
-      expect(hook.result.current.state.message).toMatch(/fetch failed/)
+      expect(hook.result.current.state.message).toMatch(/could not be updated/i)
       expect(hook.result.current.state.snapshot?.records).toHaveLength(1)
       expect(hook.result.current.state.snapshot?.records[0]?.verificationStatus).toBe('unverified')
       expect('records' in hook.result.current.state).toBe(false)
     }
+  })
+
+  it('renders persisted verified analytics immediately and keeps them after a background failure', async () => {
+    const cachedRecord = {
+      id: '5042:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0',
+      chainId: 5042,
+      contractAddress: mocks.mainnetNetwork.contractAddress,
+      networkName: 'Arc Mainnet',
+      payer: mainnetWallet,
+      txHash: `0x${'a'.repeat(64)}`,
+      blockNumber: 10n,
+      blockHash: `0x${'b'.repeat(64)}`,
+      logIndex: 0,
+      createdAt: 1_760_000_000_000,
+      totalRaw: '1000000',
+      recipients: [],
+      status: 'success',
+      verificationStatus: 'receipt-verified',
+    } as const
+    const lastSyncedAt = 1_760_000_000_000
+    mocks.readCache.mockReturnValue({
+      verified: true,
+      snapshot: {
+        records: [cachedRecord],
+        lastSyncedAt,
+        coverage: { deploymentBlock: 1n, scannedThroughBlock: 20n },
+      },
+    })
+    let failRefresh: ((error: Error) => void) | undefined
+    mocks.scan.mockReturnValue(new Promise((_resolve, reject) => {
+      failRefresh = reject
+    }))
+
+    const hook = renderHook(() => useOnchainAnalytics(mainnetWallet, 5042))
+
+    await waitFor(() => {
+      expect(hook.result.current.state.status).toBe('partial')
+      if (hook.result.current.state.status === 'partial') {
+        expect(hook.result.current.state.records).toEqual([cachedRecord])
+        expect(hook.result.current.state.isScanning).toBe(true)
+        expect(hook.result.current.state.lastSyncedAt).toBe(lastSyncedAt)
+      }
+    })
+    await act(async () => { failRefresh?.(new Error('upstream unavailable')) })
+    await waitFor(() => {
+      expect(hook.result.current.state.status).toBe('partial')
+      if (hook.result.current.state.status === 'partial') {
+        expect(hook.result.current.state.records).toEqual([cachedRecord])
+        expect(hook.result.current.state.syncError).toBe(true)
+      }
+    })
   })
 
   it('replaces a stale cached preview with freshly verified refresh results', async () => {
@@ -849,7 +937,7 @@ describe('useOnchainAnalytics', () => {
 
     await waitFor(() => expect(hook.result.current.state.status).toBe('error'))
     if (hook.result.current.state.status === 'error') {
-      expect(hook.result.current.state.message).toMatch(/historical RPC unavailable/)
+      expect(hook.result.current.state.message).toMatch(/could not be updated/i)
     }
     act(() => hook.result.current.retry())
     await waitFor(() => expect(hook.result.current.state.status).toBe('ready'))

@@ -574,6 +574,7 @@ describe('History screen', () => {
     render(<AnalyticsScreen />)
 
     expect(screen.getByText("We couldn't update your activity right now. Please try again to load confirmed activity.")).toBeTruthy()
+    expect(screen.queryByText(/historical RPC unavailable/i)).toBeNull()
     expect(screen.queryByText('Saved activity · not verified')).toBeNull()
     expect(screen.queryByText('1.00 USDC')).toBeNull()
     expect(screen.queryByText(`0x${'2'.repeat(64)}`)).toBeNull()
@@ -632,8 +633,8 @@ describe('History screen', () => {
     render(<AnalyticsScreen />)
     fireEvent.change(screen.getByLabelText('Date range'), { target: { value: 'all' } })
 
-    expect(screen.getByText('Verifying saved transactions · 2 of 5')).toBeTruthy()
-    expect(screen.getByText('Showing confirmed activity while the rest updates.')).toBeTruthy()
+    expect(screen.getByText('Checking for new activity')).toBeTruthy()
+    expect(screen.queryByText('Showing confirmed activity while the rest updates.')).toBeNull()
     expect(screen.queryByText('Contract scan status')).toBeNull()
     expect(screen.queryByText(/0xF13199D9bbf965eE10f41b531Ee4aa660bB54738/)).toBeNull()
     expect(screen.queryByText(/through block|scanning events|0 of 0/i)).toBeNull()
@@ -654,7 +655,7 @@ describe('History screen', () => {
         records: [confirmedDistribution(`0x${'8'.repeat(64)}`)],
         deploymentBlock: 1n,
         scannedThroughBlock: 100n,
-        warning: 'Synchronization failed: Request exceeds defined limit at 0x7777777777777777777777777777777777777777.',
+        warning: 'RPC rate limit exceeded at https://rpc.example.test: private provider response.',
         progress: {
           phase: 'scanning',
           blocksScanned: 0n,
@@ -678,9 +679,9 @@ describe('History screen', () => {
     render(<AnalyticsScreen />)
     fireEvent.change(screen.getByLabelText('Date range'), { target: { value: 'all' } })
 
-    expect(screen.getByText("We couldn't update your activity right now. Showing your last verified data.")).toBeTruthy()
+    expect(screen.getByText('Analytics is temporarily rate limited. Showing your last verified data.')).toBeTruthy()
     expect(screen.queryByText('Technical details')).toBeNull()
-    expect(screen.queryByText(/0x7777777777777777777777777777777777777777/)).toBeNull()
+    expect(screen.queryByText(/rpc\.example\.test|private provider response/i)).toBeNull()
     expect(screen.queryByText('Contract scan status')).toBeNull()
     expect(screen.queryByText(/through block/i)).toBeNull()
     expect(screen.getByText('Total USDC distributed').closest('article')?.textContent).toContain('1.00 USDC')
