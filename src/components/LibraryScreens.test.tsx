@@ -1135,7 +1135,7 @@ describe('History screen', () => {
     expect(screen.getAllByRole('img', { name: /no distribution activity/ }).length).toBeGreaterThan(0)
   })
 
-  it('truncates the displayed average payment to one decimal place', () => {
+  it('rounds the displayed average payment to two decimal places', () => {
     const record = {
       ...confirmedDistribution(`0x${'6'.repeat(64)}`, Date.now()),
       totalRaw: '2585714',
@@ -1159,7 +1159,7 @@ describe('History screen', () => {
     render(<AnalyticsScreen />)
 
     const average = screen.getByText('Average payment').closest('article')
-    expect(average?.textContent).toContain('2.5 USDC')
+    expect(average?.textContent).toContain('2.59 USDC')
     expect(average?.textContent).not.toContain('2.585714')
   })
 

@@ -213,8 +213,8 @@ function ArcSplitApp() {
         className="sticky top-0 z-20 px-4 py-3"
         style={{
           background: 'var(--header-bg)',
-          backdropFilter: 'blur(20px) saturate(160%)',
-          WebkitBackdropFilter: 'blur(20px) saturate(160%)',
+          backdropFilter: 'blur(var(--header-blur)) saturate(var(--header-saturate))',
+          WebkitBackdropFilter: 'blur(var(--header-blur)) saturate(var(--header-saturate))',
           borderBottom: '1px solid var(--border)',
         }}
       >
@@ -297,11 +297,12 @@ function ArcSplitApp() {
                     boxShadow: active ? '0 2px 8px rgba(0,0,0,0.12)' : 'none',
                   }}
                 >
-                  <Icon
-                    className="h-[18px] w-[18px] flex-shrink-0 stroke-[1.75]"
-                    style={{ color: active ? 'var(--accent-hover)' : 'currentColor' }}
-                    aria-hidden="true"
-                  />
+                  <span className="nav-action-icon" aria-hidden="true">
+                    <Icon
+                      className="h-[18px] w-[18px] flex-shrink-0 stroke-[1.75]"
+                      style={{ color: active ? 'var(--accent-hover)' : 'currentColor' }}
+                    />
+                  </span>
                   <span>{label}</span>
                 </button>
               )
@@ -313,17 +314,15 @@ function ArcSplitApp() {
       {/* Main */}
       <main className={`mx-auto w-full px-4 py-7 sm:px-6 sm:py-10 ${section === 'analytics' || section === 'history' ? 'max-w-4xl' : 'max-w-lg xl:max-w-xl'}`}>
         <div
-          className="payment-card rounded-3xl p-4 sm:p-6"
+          className="payment-card glass-card rounded-3xl p-4 sm:p-6"
           style={{
             background: 'var(--card-bg)',
-            backdropFilter: 'blur(30px) saturate(140%)',
-            WebkitBackdropFilter: 'blur(30px) saturate(140%)',
             border: '1px solid var(--border)',
             boxShadow: 'var(--card-shadow)',
           }}
         >
           {section === 'send' && (
-            <>
+            <div key="send" className="section-transition">
               <div className="mb-6 flex justify-center sm:mb-7">
                 <StepIndicator current={step} />
               </div>
@@ -353,17 +352,27 @@ function ArcSplitApp() {
                   />
                 )}
               </div>
-            </>
+            </div>
           )}
-          {section === 'saved' && <SavedScreen onUseRecipient={handleUseSavedRecipient} />}
+          {section === 'saved' && (
+            <div key="saved" className="section-transition">
+              <SavedScreen onUseRecipient={handleUseSavedRecipient} />
+            </div>
+          )}
           {section === 'templates' && (
-            <TemplatesScreen
-              amountRaw={amountRaw}
-              recipients={recipients}
-              onApply={handleApplyTemplate}
-            />
+            <div key="templates" className="section-transition">
+              <TemplatesScreen
+                amountRaw={amountRaw}
+                recipients={recipients}
+                onApply={handleApplyTemplate}
+              />
+            </div>
           )}
-          {section === 'history' && <HistoryScreen />}
+          {section === 'history' && (
+            <div key="history" className="section-transition">
+              <HistoryScreen />
+            </div>
+          )}
           {shouldMountAnalytics && (
             <div hidden={section !== 'analytics'}>
               <AnalyticsScreen openedAt={analyticsOpenedAt} />

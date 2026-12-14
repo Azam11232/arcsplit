@@ -54,6 +54,7 @@ import {
 } from '@/utils/analytics'
 import type { AnalyticsDateRange, DistributionBucket } from '@/utils/analytics'
 import { useOnchainAnalytics } from '@/hooks/useOnchainAnalytics'
+import { ActionIcon } from '@/components/ui'
 import { mergeOnchainAndLocalHistory } from '@/utils/onchainAnalytics'
 import type {
   LocalOnlyDistribution,
@@ -138,12 +139,10 @@ function ScreenFrame({
   return (
     <section className={`library-screen flex flex-col gap-6 ${className ?? ''}`}>
       <header className="flex items-start gap-3">
-        <div
-          className="flex h-12 w-12 flex-shrink-0 items-center justify-center rounded-2xl"
-          style={{ background: 'var(--brand-mark-bg)', border: '1px solid var(--brand-mark-border)', color: 'var(--accent-hover)' }}
-        >
-          <Icon className="h-5 w-5" aria-hidden="true" />
-        </div>
+        <ActionIcon
+          icon={Icon}
+          tone={title === 'Saved recipients' ? 'save' : title === 'Split templates' ? 'template' : title === 'Payment history' ? 'history' : 'send'}
+        />
         <div className="min-w-0">
           <h1 className="display text-2xl font-bold tracking-tight" style={{ color: 'var(--ink)' }}>{title}</h1>
           <p className="mt-1 text-sm leading-relaxed" style={{ color: 'var(--muted)' }}>{description}</p>
@@ -179,6 +178,17 @@ function hasActiveWallet(accountAddress: `0x${string}` | undefined, chainId: num
 
 function generateId(): string {
   return crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
+
+function animateSurfaceRemoval(element: HTMLElement | null) {
+  if (!element || typeof element.animate !== 'function') return
+  element.animate(
+    [
+      { opacity: 1, transform: 'translateY(0) scale(1)' },
+      { opacity: 0, transform: 'translateY(-4px) scale(0.985)' },
+    ],
+    { duration: 140, easing: 'cubic-bezier(0.2, 0.7, 0.2, 1)' },
+  )
 }
 
 export function SavedScreen({ onUseRecipient }: { onUseRecipient: (recipient: SavedRecipient) => void }) {
@@ -274,7 +284,7 @@ export function SavedScreen({ onUseRecipient }: { onUseRecipient: (recipient: Sa
           {savedRecipients.map((recipient) => (
             <article
               key={recipient.id}
-              className="flex flex-col gap-3 rounded-2xl p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5"
+              className="motion-list-item interactive-surface flex flex-col gap-3 rounded-2xl p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5"
               style={{ background: 'var(--surface-strong)', border: '1px solid var(--border)' }}
             >
               <div className="min-w-0">
@@ -293,11 +303,13 @@ export function SavedScreen({ onUseRecipient }: { onUseRecipient: (recipient: Sa
                 <button
                   type="button"
                   aria-label={`Remove ${recipient.name}`}
-                  onClick={() => setSavedRecipients(removeSavedRecipient(accountAddress, chainId, recipient.id))}
-                  className="flex h-10 w-10 items-center justify-center rounded-xl"
-                  style={{ color: 'var(--danger)', background: 'var(--danger-surface)', border: '1px solid var(--border)' }}
+                  onClick={(event) => {
+                    animateSurfaceRemoval(event.currentTarget.closest('article'))
+                    setSavedRecipients(removeSavedRecipient(accountAddress, chainId, recipient.id))
+                  }}
+                  className="flex h-10 w-10 items-center justify-center rounded-xl interactive-surface"
                 >
-                  <Trash2 className="h-4 w-4" />
+                  <ActionIcon icon={Trash2} tone="delete" size="small" label={`Remove ${recipient.name}`} />
                 </button>
               </div>
             </article>
@@ -454,7 +466,7 @@ export function TemplatesScreen({
             return (
               <article
                 key={template.id}
-                className="flex flex-col gap-3 rounded-2xl p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5"
+                className="motion-list-item interactive-surface flex flex-col gap-3 rounded-2xl p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5"
                 style={{ background: 'var(--surface-strong)', border: '1px solid var(--border)' }}
               >
                 <div className="min-w-0">
@@ -475,11 +487,13 @@ export function TemplatesScreen({
                   <button
                     type="button"
                     aria-label={`Remove template ${template.name}`}
-                    onClick={() => setTemplates(removeTemplate(accountAddress, chainId, template.id))}
-                    className="flex h-10 w-10 items-center justify-center rounded-xl"
-                    style={{ color: 'var(--danger)', background: 'var(--danger-surface)', border: '1px solid var(--border)' }}
+                    onClick={(event) => {
+                      animateSurfaceRemoval(event.currentTarget.closest('article'))
+                      setTemplates(removeTemplate(accountAddress, chainId, template.id))
+                    }}
+                    className="flex h-10 w-10 items-center justify-center rounded-xl interactive-surface"
                   >
-                    <Trash2 className="h-4 w-4" />
+                    <ActionIcon icon={Trash2} tone="delete" size="small" label={`Remove template ${template.name}`} />
                   </button>
                 </div>
               </article>
@@ -549,7 +563,7 @@ function HistoryEntryCard({
 
   return (
     <article
-      className="history-entry rounded-2xl p-4 sm:p-5"
+      className="history-entry interactive-surface rounded-2xl p-4 sm:p-5"
       style={{ background: 'var(--surface-strong)', border: '1px solid var(--border)' }}
     >
       <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
@@ -938,7 +952,7 @@ function DistributionChart({
                 id="analytics-chart-month"
                 value={selectedMonth}
                 onChange={(event) => onMonthChange(event.target.value)}
-                className="ml-2 min-h-9 rounded-xl px-3 text-sm outline-none"
+                className="motion-dropdown ml-2 min-h-9 rounded-xl px-3 text-sm outline-none"
                 style={{ color: 'var(--ink)', background: 'var(--surface-strong)', border: '1px solid var(--border)' }}
               >
                 {monthOptions.map((month) => (

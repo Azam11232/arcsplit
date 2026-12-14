@@ -20,6 +20,7 @@ import { useUsdcAllowance } from '@/hooks/useUsdcAllowance'
 import { useUsdcBalance } from '@/hooks/useUsdcBalance'
 import { playSuccessSound } from '@/utils/successSound'
 import { addHistoryEntry } from '@/utils/splitStorage'
+import { TransactionStatusPanel } from '@/components/ui'
 import {
   clearPendingTransaction,
   getPendingTransaction,
@@ -252,9 +253,14 @@ export function ReviewStep({
   const payouts = recipients.map((recipient) => recipient.amountRaw)
   const fixedTotal = recipients.reduce((sum, recipient) => sum + recipient.amountRaw, 0n)
   const distributionTotal = fixedTotal
+  const hasSelfRecipient = !!accountAddress && recipients.some(
+    (recipient) => recipient.address.toLowerCase() === accountAddress.toLowerCase()
+  )
+
   const validRecipients = recipients.length > 0
     && recipients.length <= 50
     && recipients.every((recipient) => isValidAddress(recipient.address) && recipient.amountRaw > 0n)
+    && !hasSelfRecipient
     && new Set(recipients.map((recipient) => recipient.address.toLowerCase())).size === recipients.length
   const splitMatchesTotal = amountRaw > 0n && fixedTotal === amountRaw && validRecipients
   const needsApproval = !network || allowance < distributionTotal
@@ -333,11 +339,13 @@ export function ReviewStep({
     : distributionReceiptUnknown
       ? receiptErrorMessage(distributeReceiptError, 'distribution')
       : ''
-  const preflightMessage = allowanceReadFailed
-    ? `Could not read USDC allowance: ${detailedErrorMessage(allowanceReadError)}`
-    : balanceReadFailed
-      ? `Could not read USDC balance: ${detailedErrorMessage(balanceReadError)}`
-      : !splitMatchesTotal
+  const preflightMessage = hasSelfRecipient
+    ? 'You cannot send USDC to your connected wallet. Remove that recipient before continuing.'
+    : allowanceReadFailed
+      ? `Could not read USDC allowance: ${detailedErrorMessage(allowanceReadError)}`
+      : balanceReadFailed
+        ? `Could not read USDC balance: ${detailedErrorMessage(balanceReadError)}`
+        : !splitMatchesTotal
         ? 'Allocated amounts must match the total amount, with valid, unique recipients and positive amounts.'
         : !balanceLoading && !balanceFetching && balance < distributionTotal
           ? 'Insufficient USDC balance.'
@@ -349,6 +357,10 @@ export function ReviewStep({
     if (submissionLock.current || txPhase !== 'idle') return
     if (!accountAddress) {
       setError('Connect a wallet before approving USDC.')
+      return
+    }
+    if (hasSelfRecipient) {
+      setError('You cannot send USDC to your connected wallet. Remove that recipient before continuing.')
       return
     }
     if (allowanceLoading || allowanceFetching || balanceLoading || balanceFetching
@@ -443,6 +455,7 @@ export function ReviewStep({
     allowance, balance, recipients, txPhase, allowanceLoading, allowanceFetching,
     balanceLoading, balanceFetching,
     allowanceReadFailed, balanceReadFailed, preflightMessage,
+    hasSelfRecipient,
   ])
 
   const handleDistribute = useCallback(() => {
@@ -460,6 +473,10 @@ export function ReviewStep({
     }
     if (!accountAddress) {
       setError('Connect a wallet before distributing.')
+      return
+    }
+    if (hasSelfRecipient) {
+      setError('You cannot send USDC to your connected wallet. Remove that recipient before continuing.')
       return
     }
     if (allowanceLoading || allowanceFetching || balanceLoading || balanceFetching
@@ -553,11 +570,31 @@ export function ReviewStep({
     network, accountAddress, txPhase, allowanceLoading, allowanceFetching,
     balanceLoading, balanceFetching,
     allowanceReadFailed, balanceReadFailed, preflightMessage, isProductionTestnet,
+    hasSelfRecipient,
   ])
 
   const isLoading = approvePending || approveConfirming || distributePending || distributeConfirming
     || isAllowanceRefreshing || allowanceFetching || balanceFetching
   const approveStepDone = !needsApproval || txPhase === 'distributing'
+  const approvalReverted = approveTxHash
+    && approvalContextMatches
+    && approveReceipt?.status === 'reverted'
+  const distributionReverted = distributeTxHash
+    && distributionContextMatches
+    && distributeReceipt?.status === 'reverted'
+  const transactionStatus = approvalReverted || distributionReverted
+    ? 'reverted'
+    : isDone
+      ? 'confirmed'
+      : txPhase === 'distributing' && distributeConfirming
+        ? 'confirming'
+        : txPhase === 'distributing' && distributeTxHash
+          ? 'submitted'
+          : txPhase === 'approving' && approveConfirming
+            ? 'confirming'
+            : txPhase === 'approving' && approveTxHash
+              ? 'submitted'
+              : null
   useEffect(() => {
     if (!approveTxHash || !approvalContextMatches || !approveReceipt?.status
       || handledApprovalHashes.current.has(approveTxHash)
@@ -710,73 +747,124 @@ export function ReviewStep({
     playSuccessSound()
   }, [isDone, distributeTxHash])
 
+  const successDialogRef = useRef<HTMLDivElement>(null)
+  const successPrimaryRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    if (!isDone) return
+
+    const previouslyFocused = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : undefined
+    successPrimaryRef.current?.focus()
+
+    const handleDialogKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onReset()
+        return
+      }
+      if (event.key !== 'Tab' || !successDialogRef.current) return
+
+      const focusable = Array.from(
+        successDialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+        ),
+      )
+      if (focusable.length === 0) return
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+
+    document.addEventListener('keydown', handleDialogKeyDown)
+    return () => {
+      document.removeEventListener('keydown', handleDialogKeyDown)
+      previouslyFocused?.focus()
+    }
+  }, [isDone, onReset])
+
   // ── Done state ────────────────────────────────────────────────────────────
   if (isDone) {
     return (
-      <div className="success-screen flex flex-col gap-5">
+      <div className="success-modal-backdrop" role="presentation">
         <div
-          className="flex flex-col items-center gap-4 rounded-3xl p-6 text-center sm:p-8"
-          style={{ background: 'var(--success-card-bg)', border: '1px solid var(--success-border)', boxShadow: 'var(--success-card-shadow)' }}
+          ref={successDialogRef}
+          className="success-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="payment-confirmed-title"
+          aria-describedby="payment-confirmed-description"
         >
-          <div
-            className="success-mark flex h-16 w-16 items-center justify-center rounded-full"
-            style={{ background: 'var(--success-surface)', border: '1px solid var(--success-border)' }}
-          >
-            <Check className="h-8 w-8" style={{ color: 'var(--success)' }} />
-          </div>
-          <div>
-            <h2 className="display text-xl font-bold" style={{ color: 'var(--ink)' }}>
-              Payment Sent
-            </h2>
-            <p className="mt-1 text-sm" style={{ color: 'var(--muted)' }}>
-              <span className="font-semibold tabular-nums" style={{ color: 'var(--ink)' }}>
-                {formatUsdc(amountRaw)} USDC
-              </span>{' '}
-              distributed to {recipients.length} recipient{recipients.length !== 1 ? 's' : ''}
-            </p>
-          </div>
-          {distributeTxHash && (
-            <a
-              href={txUrl(distributeTxChainId ?? ARC_MAINNET_CHAIN_ID, distributeTxHash)}
-              target="_blank"
-              rel="noreferrer"
-              className="surface-hover inline-flex min-h-10 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition-all"
-              style={{ background: 'var(--surface-muted)', color: 'var(--ink-2)', border: '1px solid var(--border)' }}
-            >
-              View on ArcScan <ExternalLink className="h-3 w-3" />
-            </a>
-          )}
-        </div>
-
-        {/* Summary */}
-        <div
-          className="rounded-2xl p-4"
-          style={{ background: 'var(--surface-muted)', border: '1px solid var(--border)' }}
-        >
-          <p className="mb-3 text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
-            Payout Summary
-          </p>
-          <div className="flex flex-col gap-2">
-            {recipients.map((r, i) => (
-              <div key={r.id} className="flex flex-wrap items-center justify-between gap-2">
-                <span className="mono text-xs" style={{ color: 'var(--ink-2)' }}>
-                  {shortAddress(r.address)}
-                </span>
-                <span className="text-sm font-semibold tabular-nums" style={{ color: 'var(--success)' }}>
-                  +{formatUsdc(payouts[i] ?? 0n)} USDC
-                </span>
+          <div className="success-screen flex flex-col gap-5 p-5 sm:p-7">
+            <div className="success-reveal flex flex-col items-center text-center">
+              <div className="success-confirmation-ring" aria-hidden="true">
+                <Check className="success-mark h-8 w-8" style={{ color: 'var(--success)' }} />
               </div>
-            ))}
+              <div className="mt-4">
+                <p className="text-xs font-semibold uppercase tracking-[0.16em]" style={{ color: 'var(--success)' }}>
+                  On-chain confirmed
+                </p>
+                <h2 id="payment-confirmed-title" className="display mt-1 text-2xl font-bold" style={{ color: 'var(--ink)' }}>
+                  Payment Sent
+                </h2>
+                <p id="payment-confirmed-description" className="mt-2 text-sm" style={{ color: 'var(--muted)' }}>
+                  <span className="font-semibold tabular-nums" style={{ color: 'var(--ink)' }}>
+                    {formatUsdc(amountRaw)} USDC
+                  </span>{' '}
+                  distributed to {recipients.length} recipient{recipients.length !== 1 ? 's' : ''}
+                </p>
+              </div>
+              {distributeTxHash && (
+                <a
+                  href={txUrl(distributeTxChainId ?? ARC_MAINNET_CHAIN_ID, distributeTxHash)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="surface-hover interactive-surface mt-4 inline-flex min-h-10 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition-all"
+                  style={{ background: 'var(--surface-muted)', color: 'var(--ink-2)', border: '1px solid var(--border)' }}
+                >
+                  View on ArcScan <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
+            </div>
+
+            <div
+              className="success-reveal rounded-2xl p-4"
+              style={{ background: 'var(--surface-muted)', border: '1px solid var(--border)' }}
+            >
+              <p className="mb-3 text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+                Payout Summary
+              </p>
+              <div className="flex flex-col gap-2">
+                {recipients.map((r, i) => (
+                  <div key={r.id} className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="mono text-xs" style={{ color: 'var(--ink-2)' }}>
+                      {shortAddress(r.address)}
+                    </span>
+                    <span className="text-sm font-semibold tabular-nums" style={{ color: 'var(--success)' }}>
+                      +{formatUsdc(payouts[i] ?? 0n)} USDC
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <button
+              ref={successPrimaryRef}
+              onClick={onReset}
+              className="interactive-surface min-h-12 w-full rounded-2xl py-3.5 text-sm font-semibold text-white transition-all hover:brightness-110"
+              style={{ background: 'var(--accent-gradient)', boxShadow: '0 8px 22px rgba(103,94,232,0.2)' }}
+            >
+              Split Another Payment
+            </button>
           </div>
         </div>
-
-        <button
-          onClick={onReset}
-          className="min-h-12 w-full rounded-2xl py-3.5 text-sm font-semibold text-white transition-all hover:brightness-110"
-          style={{ background: 'var(--accent-gradient)', boxShadow: '0 8px 22px rgba(103,94,232,0.2)' }}
-        >
-          Split Another Payment
-        </button>
       </div>
     )
   }
@@ -797,6 +885,31 @@ export function ReviewStep({
           {network?.name ?? 'Unsupported network'}
         </span>
       </div>
+
+      {transactionStatus === 'submitted' && (
+        <TransactionStatusPanel
+          status="submitted"
+          title="Transaction submitted"
+          description="Waiting for an on-chain result. No success state is shown until confirmation."
+          icon={<Loader2 className="h-4 w-4 animate-spin" />}
+        />
+      )}
+      {transactionStatus === 'confirming' && (
+        <TransactionStatusPanel
+          status="confirming"
+          title="Confirming on-chain"
+          description="The network is finalizing the transaction. Keep this page open."
+          icon={<Loader2 className="h-4 w-4 animate-spin" />}
+        />
+      )}
+      {transactionStatus === 'reverted' && (
+        <TransactionStatusPanel
+          status="reverted"
+          title="Transaction reverted"
+          description="The transaction did not complete. No payment was recorded as successful."
+          icon={<AlertCircle className="h-4 w-4" />}
+        />
+      )}
 
       {/* Amount summary */}
       <div

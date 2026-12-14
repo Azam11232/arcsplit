@@ -57,7 +57,11 @@ export interface SplitAnalytics {
 
 export function formatAveragePayment(raw: bigint | undefined): string {
   if (raw === undefined) return '—'
-  return `${formatUnitsFixed(raw, USDC_DECIMALS, 1)} USDC`
+  const centRaw = 10n ** BigInt(USDC_DECIMALS - 2)
+  const magnitude = raw < 0n ? -raw : raw
+  const roundedMagnitude = (magnitude + centRaw / 2n) / centRaw * centRaw
+  const roundedRaw = raw < 0n ? -roundedMagnitude : roundedMagnitude
+  return `${formatUnitsFixed(roundedRaw, USDC_DECIMALS, 2)} USDC`
 }
 
 function parseBoundary(value: string | undefined, field: string): number | undefined {

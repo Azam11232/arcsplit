@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { Plus, Trash2, ArrowRight, ArrowLeft, AlertCircle, UserPlus, Bookmark } from 'lucide-react'
 import { useAccount } from 'wagmi'
 import { toast } from 'sonner'
@@ -28,12 +28,36 @@ function shortName(address: string) {
   return `${address.slice(0, 6)}…${address.slice(-4)}`
 }
 
+async function animateSurfaceRemoval(element: HTMLElement | null) {
+  if (!element || typeof element.animate !== 'function') return
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+
+  try {
+    await element.animate(
+      [
+        { opacity: 1, transform: 'translateY(0) scale(1)' },
+        { opacity: 0, transform: 'translateY(-4px) scale(0.985)' },
+      ],
+      { duration: 140, easing: 'cubic-bezier(0.2, 0.7, 0.2, 1)' },
+    ).finished
+  } catch {
+    // A cancelled or interrupted exit should still complete the removal.
+  }
+}
+
 export function RecipientsStep({ amountRaw, recipients, onChange, onNext, onBack }: Props) {
   const { address: accountAddress, chainId } = useAccount()
   const canSaveRecipient = !!accountAddress && !!getArcNetwork(chainId)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [amountDrafts, setAmountDrafts] = useState<Record<string, AmountDraft>>({})
   const [globalError, setGlobalError] = useState('')
+  const [removingId, setRemovingId] = useState<string | null>(null)
+  const removingActiveRef = useRef(false)
+  const recipientsRef = useRef(recipients)
+
+  useLayoutEffect(() => {
+    recipientsRef.current = recipients
+  }, [recipients])
   const fixedTotal = recipients.reduce((sum, recipient) => sum + recipient.amountRaw, 0n)
   const fixedRemaining = amountRaw - fixedTotal
 
@@ -50,7 +74,13 @@ export function RecipientsStep({ amountRaw, recipients, onChange, onNext, onBack
 
   const removeRecipient = useCallback(
     (id: string) => {
-      const next = recipients.filter((r) => r.id !== id)
+      const currentRecipients = recipientsRef.current
+      if (currentRecipients.length <= 1) return
+
+      const next = currentRecipients.filter((r) => r.id !== id)
+      if (next.length === currentRecipients.length) return
+
+      recipientsRef.current = next
       setErrors((e) => {
         const copy = { ...e }
         delete copy[id]
@@ -64,7 +94,27 @@ export function RecipientsStep({ amountRaw, recipients, onChange, onNext, onBack
       onChange(next)
       setGlobalError('')
     },
-    [recipients, onChange]
+    [onChange]
+  )
+
+  const removeRecipientWithAnimation = useCallback(
+    async (id: string, element: HTMLElement | null) => {
+      if (removingActiveRef.current) return
+      if (recipientsRef.current.length <= 1) return
+      if (!recipientsRef.current.some((recipient) => recipient.id === id)) return
+
+      removingActiveRef.current = true
+      setRemovingId(id)
+
+      try {
+        await animateSurfaceRemoval(element)
+        removeRecipient(id)
+      } finally {
+        removingActiveRef.current = false
+        setRemovingId(null)
+      }
+    },
+    [removeRecipient],
   )
 
   const updateAddress = useCallback(
@@ -146,6 +196,12 @@ export function RecipientsStep({ amountRaw, recipients, onChange, onNext, onBack
           ? 'The zero address cannot receive USDC.'
           : 'Invalid Ethereum address.'
         ok = false
+      } else if (
+        accountAddress &&
+        r.address.toLowerCase() === accountAddress.toLowerCase()
+      ) {
+        newErrors[r.id] = 'You cannot send USDC to your connected wallet.'
+        ok = false
       } else if (seen.has(r.address.toLowerCase())) {
         newErrors[r.id] = 'Duplicate address.'
         ok = false
@@ -171,7 +227,7 @@ export function RecipientsStep({ amountRaw, recipients, onChange, onNext, onBack
 
     setErrors(newErrors)
     return ok
-  }, [recipients, amountDrafts, fixedTotal, amountRaw, fixedRemaining])
+  }, [recipients, amountDrafts, fixedTotal, amountRaw, fixedRemaining, accountAddress])
 
   const handleNext = useCallback(() => {
     if (validate()) onNext()
@@ -180,7 +236,9 @@ export function RecipientsStep({ amountRaw, recipients, onChange, onNext, onBack
     const draft = amountDrafts[recipient.id]
     return draft?.amountRaw === recipient.amountRaw && !!draft.error
   })
-
+  const hasSelfRecipient = !!accountAddress && recipients.some(
+    (recipient) => recipient.address.toLowerCase() === accountAddress.toLowerCase(),
+  )
   return (
     <div className="flex flex-col gap-4">
       {/* Header row */}
@@ -214,15 +272,18 @@ export function RecipientsStep({ amountRaw, recipients, onChange, onNext, onBack
           const amountDraft = amountDrafts[r.id]?.amountRaw === r.amountRaw
             ? amountDrafts[r.id]
             : undefined
-          const message = amountDraft?.error || rowError
+          const isSelfRecipient = !!accountAddress
+            && r.address.toLowerCase() === accountAddress.toLowerCase()
+          const message = amountDraft?.error || rowError || (
+            isSelfRecipient ? 'You cannot send USDC to your connected wallet.' : ''
+          )
           return (
             <div
               key={r.id}
-              className="recipient-card rounded-2xl p-4 sm:p-5"
+              className="recipient-card motion-list-item rounded-2xl p-4 sm:p-5"
               style={{
                 background: 'var(--surface-strong)',
                 border: message ? '1.5px solid var(--danger)' : '1.5px solid var(--border)',
-                backdropFilter: 'blur(10px)',
               }}
             >
               <div className="mb-2 flex items-center justify-between">
@@ -231,10 +292,16 @@ export function RecipientsStep({ amountRaw, recipients, onChange, onNext, onBack
                 </span>
                 {recipients.length > 1 && (
                   <button
-                    onClick={() => removeRecipient(r.id)}
+                    onClick={(event) => {
+                      void removeRecipientWithAnimation(
+                        r.id,
+                        event.currentTarget.closest<HTMLElement>('.recipient-card'),
+                      )
+                    }}
                     className="flex h-10 w-10 items-center justify-center rounded-xl transition-all hover:bg-rose-400/10 hover:opacity-100"
                     style={{ color: 'var(--danger)' }}
                     aria-label={`Remove recipient ${idx + 1}`}
+                    disabled={removingId !== null}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -271,9 +338,10 @@ export function RecipientsStep({ amountRaw, recipients, onChange, onNext, onBack
                   />
                   <span className="text-sm font-medium" style={{ color: 'var(--muted)' }}>USDC</span>
                 </div>
-                {canSaveRecipient && r.address && isValidAddress(r.address) && (
+                {canSaveRecipient && r.address && isValidAddress(r.address) && !isSelfRecipient && (
                   <button
                     type="button"
+                    aria-label={`Save recipient ${idx + 1}`}
                     onClick={() => {
                       saveRecipient(accountAddress, chainId, { name: shortName(r.address), address: r.address })
                       toast.success('Recipient saved for this wallet and network.')
@@ -367,7 +435,7 @@ export function RecipientsStep({ amountRaw, recipients, onChange, onNext, onBack
         </button>
         <button
           onClick={handleNext}
-          disabled={recipients.length === 0 || fixedTotal !== amountRaw || hasInvalidAmountInput}
+          disabled={recipients.length === 0 || fixedTotal !== amountRaw || hasInvalidAmountInput || hasSelfRecipient}
           className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-2xl py-3.5 text-sm font-semibold text-white transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
           style={{ background: 'var(--accent-gradient)', boxShadow: '0 8px 22px rgba(103,94,232,0.18)' }}
         >

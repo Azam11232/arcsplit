@@ -306,7 +306,7 @@ describe('ReviewStep receipt handling', () => {
   })
 
   it('blocks fixed distribution when the fixed total does not match the split amount', async () => {
-    const view = render(
+    render(
       <ReviewStep
         amountRaw={2_000_000n}
         recipients={[
@@ -320,6 +320,50 @@ describe('ReviewStep receipt handling', () => {
 
     expect(screen.getByText(/Allocated amounts must match the total amount/i)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /approve usdc/i }))
+    expect(mocks.approveCalls).toHaveLength(0)
+    expect(mocks.distributeCalls).toHaveLength(0)
+  })
+
+  it('blocks approval and distribution when a recipient matches the connected wallet', async () => {
+    const selfRecipients = [
+      { id: 'self', address: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', amountRaw: 1_250_000n },
+      recipients[1],
+    ]
+    mocks.allowance.isError = true
+    mocks.allowance.error = new Error('allowance unavailable')
+    const view = render(
+      <ReviewStep
+        amountRaw={2_000_000n}
+        recipients={selfRecipients}
+        onBack={vi.fn()}
+        onReset={vi.fn()}
+      />,
+    )
+
+    expect((await screen.findByRole('alert')).textContent).toContain(
+      'You cannot send USDC to your connected wallet. Remove that recipient before continuing.',
+    )
+    const approveButton = screen.getByRole('button', { name: /approve usdc/i }) as HTMLButtonElement
+    expect(approveButton.disabled).toBe(true)
+    fireEvent.click(approveButton)
+    expect(mocks.approveCalls).toHaveLength(0)
+    expect(mocks.distributeCalls).toHaveLength(0)
+
+    mocks.allowance.isError = false
+    mocks.allowance.error = null
+    mocks.allowance.raw = 2_000_000n
+    view.rerender(
+      <ReviewStep
+        amountRaw={2_000_000n}
+        recipients={selfRecipients}
+        onBack={vi.fn()}
+        onReset={vi.fn()}
+      />,
+    )
+
+    const distributeButton = await screen.findByRole('button', { name: /distribute now/i }) as HTMLButtonElement
+    expect(distributeButton.disabled).toBe(true)
+    fireEvent.click(distributeButton)
     expect(mocks.approveCalls).toHaveLength(0)
     expect(mocks.distributeCalls).toHaveLength(0)
   })
@@ -454,6 +498,8 @@ describe('ReviewStep receipt handling', () => {
     )
 
     expect(await screen.findByText('Payment Sent')).toBeTruthy()
+    expect(screen.getByRole('dialog', { name: 'Payment Sent' })).toBeTruthy()
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Split Another Payment' }))
     expect(onDistributionConfirmed).toHaveBeenCalledTimes(1)
     expect(getHistory('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 5042)[0]).toMatchObject({
       status: 'success',

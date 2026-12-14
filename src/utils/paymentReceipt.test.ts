@@ -5,15 +5,19 @@ import { getArcNetwork } from './arcsplit'
 import { createPaymentReceiptPdf, downloadPaymentReceipt } from './paymentReceipt'
 import type { PaymentReceiptData } from './paymentReceipt'
 import type { OnchainDistributionRecord } from './onchainAnalytics'
-import { verifyHistoryDistributionReceipt } from './onchainAnalytics'
+import { verifyDistributionReceipt, verifyHistoryDistributionReceipt } from './onchainAnalytics'
 import * as onchainAnalytics from './onchainAnalytics'
+
+const payer = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' as Address
+const blockHash = `0x${'c'.repeat(64)}` as Hash
+const contract = getArcNetwork(5042)!.contractAddress
 
 const successfulReceipt: PaymentReceiptData = {
   id: 'receipt',
   txHash: `0x${'a'.repeat(64)}`,
   chainId: 5042,
   status: 'success',
-  contractAddress: '0x4444444444444444444444444444444444444444',
+  contractAddress: contract,
   networkName: 'Arc Mainnet',
   mode: 'fixed',
   totalRaw: '1500000',
@@ -23,16 +27,12 @@ const successfulReceipt: PaymentReceiptData = {
   ],
   createdAt: Date.UTC(2026, 10, 19, 12),
 }
-
-const payer = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' as Address
-const blockHash = `0x${'c'.repeat(64)}` as Hash
 const distributedEvent = parseAbiItem(
   'event Distributed(address indexed payer, uint256 totalAmount, uint256 recipientCount)',
 )
 const recipientPayoutEvent = parseAbiItem(
   'event RecipientPayout(address indexed recipient, uint256 amount)',
 )
-const contract = getArcNetwork(successfulReceipt.chainId)!.contractAddress
 const transactionHash = successfulReceipt.txHash as Hash
 const verifiedReceipt: OnchainDistributionRecord = {
   id: `5042:${transactionHash.slice(2).toLowerCase()}:2`,
@@ -89,20 +89,31 @@ const distributionLogs = [
   },
 ]
 
-function receiptClient(logs = distributionLogs): PublicClient {
+interface ReceiptClientOptions {
+  sender?: Address
+  target?: Address
+}
+
+function receiptClient(
+  logs = distributionLogs,
+  options: ReceiptClientOptions = {},
+): PublicClient {
+  const sender = options.sender ?? payer
+  const target = options.target ?? contract
   return {
     chain: { id: successfulReceipt.chainId },
     getTransaction: vi.fn(async () => ({
       hash: transactionHash,
-      from: payer,
-      to: contract,
+      from: sender,
+      to: target,
     })),
     getTransactionReceipt: vi.fn(async () => ({
       transactionHash,
       blockNumber: 13n,
       blockHash,
       status: 'success',
-      to: contract,
+      from: sender,
+      to: target,
       logs,
     })),
     getBlock: vi.fn(async () => ({
@@ -274,5 +285,58 @@ describe('payment receipt PDF', () => {
       ...successfulReceipt,
       contractAddress: contract,
     }, missingEventClient, payer)).rejects.toThrow(/no matching ArcSplit distribution event/i)
+  })
+
+  it('rejects a transaction sender that differs from the connected wallet', async () => {
+    const wrongWallet = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' as Address
+    await expect(downloadPaymentReceipt(
+      successfulReceipt,
+      receiptClient(distributionLogs, { sender: wrongWallet }),
+      payer,
+    )).rejects.toThrow(/sender does not match the saved payer/i)
+  })
+
+  it('rejects a transaction target that differs from the ArcSplit contract', async () => {
+    const wrongContract = '0x3333333333333333333333333333333333333333' as Address
+    await expect(downloadPaymentReceipt(
+      successfulReceipt,
+      receiptClient(distributionLogs, { target: wrongContract }),
+      payer,
+    )).rejects.toThrow(/target does not match the saved ArcSplit contract/i)
+  })
+
+  it('rejects a mismatched Distributed event payer', () => {
+    const mismatchedPayer = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' as Address
+    const mismatchedLog = {
+      address: contract,
+      blockNumber: 13n,
+      blockHash,
+      data: encodeAbiParameters(
+        [{ type: 'uint256' }, { type: 'uint256' }],
+        [1_500_000n, 2n],
+      ),
+      logIndex: 2,
+      topics: [
+        toEventSelector(distributedEvent),
+        encodeAbiParameters([{ type: 'address' }], [mismatchedPayer]),
+      ],
+      transactionHash,
+    } as Parameters<typeof verifyDistributionReceipt>[0]
+
+    expect(() => verifyDistributionReceipt(
+      mismatchedLog,
+      {
+        blockNumber: 13n,
+        blockHash,
+        from: payer,
+        to: contract,
+        status: 'success',
+        transactionHash,
+        logs: distributionLogs,
+      },
+      { timestamp: BigInt(Math.floor(successfulReceipt.createdAt / 1_000)), hash: blockHash },
+      payer,
+      { chainId: successfulReceipt.chainId, networkName: successfulReceipt.networkName, contractAddress: contract },
+    )).toThrow(/Distributed event payer did not match/i)
   })
 })

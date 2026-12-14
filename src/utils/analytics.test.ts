@@ -24,13 +24,13 @@ function historyEntry(
 }
 
 describe('formatAveragePayment', () => {
-  it('truncates to one decimal place without rounding', () => {
-    expect(formatAveragePayment(2_585_714n)).toBe('2.5 USDC')
+  it('rounds to two decimal places', () => {
+    expect(formatAveragePayment(2_585_714n)).toBe('2.59 USDC')
   })
 
-  it('formats zero and other small values with one decimal place', () => {
-    expect(formatAveragePayment(0n)).toBe('0.0 USDC')
-    expect(formatAveragePayment(150_000n)).toBe('0.1 USDC')
+  it('formats zero and other small values with two decimal places', () => {
+    expect(formatAveragePayment(0n)).toBe('0.00 USDC')
+    expect(formatAveragePayment(150_000n)).toBe('0.15 USDC')
   })
 
   it('preserves the unavailable display when no average exists', () => {
@@ -39,6 +39,21 @@ describe('formatAveragePayment', () => {
 })
 
 describe('calculateSplitAnalytics', () => {
+  it('calculates the average from confirmed distribution amounts', () => {
+    const history = Array.from({ length: 6 }, (_, index) => historyEntry({
+      txHash: `0x${index.toString(16).padStart(64, '0')}`,
+      createdAt: Date.UTC(2026, 10, 19, index),
+      totalRaw: '2250000',
+    }))
+
+    const analytics = calculateSplitAnalytics(history)
+
+    expect(analytics.successfulCount).toBe(6)
+    expect(analytics.totalRaw).toBe(13_500_000n)
+    expect(analytics.averageRaw).toBe(2_250_000n)
+    expect(formatAveragePayment(analytics.averageRaw)).toBe('2.25 USDC')
+  })
+
   it('excludes unverifiable or tampered cache records from all analytics totals', () => {
     const analytics = calculateSplitAnalytics([
       {
